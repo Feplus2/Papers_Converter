@@ -12,7 +12,7 @@ from pathlib import Path
 
 import config
 import llm_thinking
-from article_boundary import apply_article_boundary
+from article_boundary import apply_article_boundary, trim_next_article_column
 from cover_detect import detect_cover_pages
 from link_extractor import _REF_NUM_RE  # 条目编号解析与 #ref-N 锚点同源
 
@@ -97,6 +97,7 @@ def _balance_math_braces(text: str) -> str:
             inner, pre, post = seg[2:-2], "$$", "$$"
         else:
             inner, pre, post = seg[1:-1], "$", "$"
+            inner = _repair_inline_ocr(inner)
         bare = inner.replace("\\{", "").replace("\\}", "")
         deficit = bare.count("{") - bare.count("}")
         if 0 < deficit <= 3:
@@ -104,8 +105,24 @@ def _balance_math_braces(text: str) -> str:
             fb = fixed.replace("\\{", "").replace("\\}", "")
             if fb.count("{") == fb.count("}"):
                 return pre + fixed + post
-        return seg
+        return pre + inner + post
     return _MATH_SEG_RE.sub(_fix, text)
+
+
+def _repair_inline_ocr(tex: str) -> str:
+    """只修有明确记号证据的错误，不对任意双上标猜测数学含义。"""
+    # ORCID 标记与作者单位同为上标，给第二个上标独立的空基底。
+    if tex.startswith("^{id}^{"):
+        tex = tex.replace("^{id}^{", "^{id}{}^{", 1)
+    # 统计显著性标记：Markdown 转义的星号进入了数学段。
+    if tex.startswith(r"\*") and re.match(r"^(?:\\\*){1,4}\s*[pP]\s*[<=>]", tex):
+        tex = tex.replace(r"\*", "*")
+    # 同一元素的氧化还原对：斜杠与第二个粒子被吞进前一个电荷上标，
+    # 随后的电荷因此成为非法的第二个上标。保留原元素、下标和两侧电荷。
+    if "}^{" in tex and "/" in tex:
+        tex = re.sub(r"^([A-Z][a-z]?)\^\{(\d+[+-])/(\1_\{\d+\})\}\^\{([a-z0-9]+[+-])\}$",
+                     r"\1^{\2}/\3^{\4}", tex)
+    return tex
 
 
 # 引文上标化（"$^{[1-7]}" / "$^{[12]}" / "$^{[13b]}$"）回改契约形式（"[1-7]" 等）；
@@ -142,6 +159,9 @@ def _normalize_inline(text: str) -> str:
     if "<" in text:
         text = re.sub(r"<sup>\s*</sup>", "", text)
         text = re.sub(r"<sub>\s*</sub>", "", text)
+        # JATS 的上标引文已经有 Markdown 链接。包进 LaTeX 会让渲染器把
+        # 链接当公式，既无法点击又破坏公式语法。保留化学价态等真正的上标。
+        text = re.sub(r"<sup>([^<>]*\]\(#ref-\d+\)[^<>]*)</sup>", r"\1", text)
         # 纯脚注符号（\* * † ‡ § ¶ # ☒ ✉）不包 LaTeX（$^{\*}$ 等非法 KaTeX）
         text = re.sub(r"<sup>([\\*†‡§¶#☒✉\s]+)</sup>", r"\1", text)
         text = re.sub(r"<sup>(.*?)</sup>", r"$^{\1}$", text, flags=re.S)
@@ -168,6 +188,7 @@ _NOISE_TYPES = {"header", "footer", "page_number", "aside_text"}
 # 固定段标题（不自动编号）
 _FIXED_SECTIONS = {
     "abstract", "摘要", "acknowledgments", "acknowledgements", "references",
+    "参考文献", "literature cited", "bibliography", "works cited",
     "references and notes", "supplementary materials", "supporting information",
     "author contributions", "competing interests", "data availability",
     "methods", "experimental", "experimental section",
@@ -205,11 +226,14 @@ _PUB_NOISE_RES = [
     re.compile(r"^OPEN ACCESS\b", re.I),
     re.compile(r"^https?://doi\.org/\S+\s*$", re.I),
     re.compile(r"^10\.\d{4,}/\S+\s*$", re.I),   # 裸 DOI行（无 https 前缀）
-    re.compile(r"\b(View the article online|Terms of service|Use of this article|Reprints and permissions)\b", re.I),
+    re.compile(r"^(View the article online|Terms of service|Use of this article)\b", re.I),
+    # 元数据与利益冲突声明可能共用一段。只有整段都是转载说明时才丢弃。
+    re.compile(r"^Reprints and permissions(?: information is available at \S+)?\.?$", re.I),
     re.compile(r"^(Permissions|Download PDF|Cite this|Metrics|Share|Read Online)\s*$", re.I),
     # 出版日期行（关键词+日期/月份/online，避免误伤 "Published studies..." 正文）
     re.compile(r"^(Received|Accepted|Revised|Published|Final version)\s*[:,]?\s*(\d|January|February|March|April|May|June|July|August|September|October|November|December|online|in revised|for publication)", re.I),
-    re.compile(r"^(RECEIVED|ACCEPTED|PUBLISHED)\b", re.I),
+    re.compile(r"^(Received|Accepted|Published)\s*(?:[:：]|$)", re.I),
+    re.compile(r"^(?:Accepted (?:author )?manuscript(?: online:.*)?|Published in)$", re.I),
     re.compile(r"^Received in revised", re.I),
     re.compile(r"^(Published|Downloaded) on\b", re.I),   # RSC 页脚残留（无前缀可剥时整块丢弃）
     # 独立的续表标记行（"Table 1 (Contd.)"），表已在别处，标记本身是噪声
@@ -237,6 +261,10 @@ def _clean_paragraph(text: str):
     t = text.strip()
     if not t:
         return None
+
+    # 摘要和独立一行的许可说明有时同属一个 OCR 块。压空白前先拆出末行，
+    # 避免整段被 Creative Commons 关键词过滤。
+    t = re.sub(r"\n\s*©[^\n]*Creative Commons[^\n]*$", "", t, flags=re.I).strip()
 
     # 剥离 RSC 页脚前缀（"Published on 17 May 2010. Downloaded on 29/07/2013 19:30:29. "），
     # 保留粘连的正文（如表注 "Table 1 Selection of ..."）；剥完为空则下面按纯噪声丢弃
@@ -290,6 +318,7 @@ class ProcessedBlock:
         self.caption = kwargs.get("caption", "")
         self.img_src = kwargs.get("img_src", "")  # 原始图片路径
         self.img_new_name = kwargs.get("img_new_name", "")  # 重命名后
+        self.merged_image = kwargs.get("merged_image")  # 源 PDF 直接重裁的图片字节
         self.page_idx = kwargs.get("page_idx", 0)
         self.bbox = kwargs.get("bbox")  # 页面归一化坐标（图组并集重裁用，见 figure_merger）
         # 源 PDF 页码（0 基；PDF 原生链接注入用，见 link_extractor）。
@@ -300,9 +329,18 @@ class ProcessedBlock:
     def __repr__(self):
         return f"<{self.kind}: {self.content[:50]}...>"
 
+    @property
+    def panel_detail(self) -> str:
+        """面板的文字说明或来源。忽略裸 (a)、(b2)、坐标刻度等图内标记。"""
+        text = (self.caption or "").strip()
+        if len(text) > 20 or re.search(r"(?<!\\)\b[A-Za-z]{4,}\b|[\u3400-\u9fff]{2,}", text):
+            return text
+        return ""
+
 
 def process_content(content_list: list[dict], images_dir: str = "",
-                    use_llm: bool = False, title: str = "") -> list[ProcessedBlock]:
+                    use_llm: bool = False, title: str = "",
+                    doi: str = "") -> list[ProcessedBlock]:
     """
     处理 content_list，返回结构化的 ProcessedBlock 列表。
 
@@ -316,7 +354,8 @@ def process_content(content_list: list[dict], images_dir: str = "",
         ProcessedBlock 列表
     """
     # Step 1: 检测并跳过封面页（只可能判 page 0，判定依据带日志，见 cover_detect）
-    cover_pages = detect_cover_pages(content_list, title=title)
+    cover_pages = detect_cover_pages(content_list, title=title, doi=doi,
+                                     use_llm=None if use_llm else False)
 
     # Step 2: 过滤噪声块（page_footnote 不再丢弃——作者单位/正文脚注是正文
     # 一部分，丢失违反文本零丢失红线；在 _build_ir 里落成独立 footnote 块）。
@@ -333,6 +372,10 @@ def process_content(content_list: list[dict], images_dir: str = "",
             continue
         filtered.append(block)
 
+    # 共页双栏有时先读右侧新文标题，再读左侧实验与文献。保留原始边框时才可判定。
+    if config.ARTICLE_BOUNDARY:
+        filtered = trim_next_article_column(filtered, dropped_noise, title, doi)
+
     # Step 2.5: 跨页表格合并（借鉴 MinerU-Popo table_merge_filter 的规则集：
     # 候选配对/caption 一致性/列数兼容/表头去重，纯规则、保守拒绝）
     filtered = _merge_cross_page_tables(filtered)
@@ -344,6 +387,10 @@ def process_content(content_list: list[dict], images_dir: str = "",
     # 锚点强信号触发，弱信号不动刀；见 article_boundary 与 docs/structure-detection.md）
     if config.ARTICLE_BOUNDARY:
         blocks = apply_article_boundary(blocks, title)
+
+    # 引擎偶把材料清单、作者单位甚至上篇文章的文献表标为 ref_text。
+    # 自动补的标题只用于阅读，绝不能反过来充当裁掉后文的依据。
+    _ensure_references_heading(blocks)
 
     # Step 4: 标题结构分类（区分章节/图注/噪声/副标题）
     blocks = _classify_headings(blocks, use_llm=use_llm, title=title)
@@ -641,7 +688,15 @@ def _llm_classify(blocks, heading_idxs, feat, classes, title) -> None:
         logger.warning(f"  LLM 标题分类失败（保留规则结果）: {e}")
 
 
-def _build_ir(blocks: list[dict], images_dir: str) -> list[ProcessedBlock]:
+# 正文后置的致谢、作者简介有时完全没有 text_level。只认明确标签或学位履历，
+# 避免把题目里提到 funding 等词的文献续行截掉。
+_AFTER_REFERENCES = re.compile(
+    r"^(?:(?i:acknowledg(?:e)?ments?|funding|author contributions|supplementary materials?|"
+    r"supporting information|致谢|作者简介)\s*[:：]|"
+    r"(?:[A-Z]\S*\s+){2,5}received (?:his|her|their) (?:[BMD]\.|Ph\.?D|degree|doctorate))")
+
+
+def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list[ProcessedBlock]:
     """将过滤后的块转换为 IR"""
     result = []
     current_page = -1
@@ -655,7 +710,7 @@ def _build_ir(blocks: list[dict], images_dir: str) -> list[ProcessedBlock]:
         text = _normalize_inline(block.get("text", "").strip())
 
         # 页码锚点
-        if page_idx != current_page:
+        if not xml and page_idx != current_page:
             current_page = page_idx
             result.append(ProcessedBlock("page_anchor", content=str(page_idx + 1), page_idx=page_idx))
 
@@ -665,6 +720,17 @@ def _build_ir(blocks: list[dict], images_dir: str) -> list[ProcessedBlock]:
             continue
 
         # --- Heading ---
+        if xml and block_type == "text":
+            # 出版社已声明段落和章节，不用 PDF 的噪声、段落合并和标题猜测规则。
+            level = block.get("text_level")
+            if level:
+                result.append(ProcessedBlock("heading", content=_heading_plain_math(text),
+                                             level=level))
+            else:
+                paragraph = ProcessedBlock("paragraph", content=text)
+                paragraph.xml_anchor = block.get("xml_anchor")
+                result.append(paragraph)
+            continue
         if block_type == "text" and block.get("text_level"):
             # 跳过噪声标题（"You may also like" / 期刊名等出版元数据）
             hnorm = re.sub(r"\s+", " ", text).lower().rstrip(":.")
@@ -731,7 +797,9 @@ def _build_ir(blocks: list[dict], images_dir: str) -> list[ProcessedBlock]:
             continue
 
         # --- 参考文献 ---
-        if block_type == "ref_text" or in_references:
+        if in_references and block_type == "text" and _AFTER_REFERENCES.match(text):
+            in_references = False
+        if block_type == "ref_text" or (in_references and block_type == "text"):
             if text:
                 result.append(ProcessedBlock("reference", content=text, src_page=page_idx))
             continue
@@ -744,7 +812,8 @@ def _build_ir(blocks: list[dict], images_dir: str) -> list[ProcessedBlock]:
             eq_text = text
             if not eq_text.startswith("$$"):
                 eq_text = f"$$\n{eq_text}\n$$"
-            result.append(ProcessedBlock("equation", content=eq_text, src_page=page_idx))
+            result.append(ProcessedBlock("equation", content=eq_text, src_page=page_idx,
+                                         bbox=block.get("bbox")))
             continue
 
         # --- 表格 ---
@@ -757,14 +826,14 @@ def _build_ir(blocks: list[dict], images_dir: str) -> list[ProcessedBlock]:
                 # 表体内同样可能有断裂上下标与上标化引文（HTML 表格不经 _normalize_inline）
                 body = _normalize_citation_sup(_repair_script_frac(body))
             caption = _extract_table_caption(block)
-            if not caption or _is_junk_caption(caption):
+            if not xml and (not caption or _is_junk_caption(caption)):
                 # caption 缺失/是垃圾时，尝试绑定紧邻前驱的 "Table N" 段落为表注
                 # （RSC 版式：表注常被页脚噪声粘连成独立文本块）
                 if result and result[-1].kind == "paragraph" \
                         and re.match(r"^Table\s+\d", result[-1].content):
                     caption = result.pop().content
             if body:
-                body, rescued = _rescue_prose_cells(body, page_idx)
+                body, rescued = (body, []) if xml else _rescue_prose_cells(body, page_idx)
                 if body:
                     result.append(ProcessedBlock(
                         "table", content=body, caption=caption, page_idx=page_idx,
@@ -783,6 +852,8 @@ def _build_ir(blocks: list[dict], images_dir: str) -> list[ProcessedBlock]:
                     page_idx=page_idx,
                     src_page=page_idx,
                 ))
+            for note in _media_notes(block, caption):
+                result.append(ProcessedBlock("media_note", content=note, src_page=page_idx))
             continue
 
         # --- 图片/图表 ---
@@ -790,15 +861,22 @@ def _build_ir(blocks: list[dict], images_dir: str) -> list[ProcessedBlock]:
             img_path = block.get("img_path", "")
             # 提取原始 caption（图组编号由 _assign_figure_numbers 统一处理）
             caption = _extract_caption(block)
+            notes = _media_notes(block, caption)
+            # 双栏图注有时前半截在 footnote，后半截才在 caption。只有明确的
+            # 领起图号才交换顺序，普通注释留在图下方单独成段。
+            if (notes and _FIG_CAP_START_RE.match(notes[0])
+                    and not _FIG_NUM_RE.match(caption)):
+                caption = " ".join(notes + [caption]).strip()
+                notes = []
             # caption 混入正文（MinerU 把图下方文字栏并进 image_caption）：
             # 小写起首的长句；或无 Fig/Table 等编号前缀的多句长段（真图注通常
             # 1-2 句或带编号前缀）→ 拆出为段落接回阅读流
             body_text = ""
-            if caption:
+            if caption and not xml:
                 lower_start = len(caption) > 40 and re.match(r"^[a-z]", caption)
                 prose_like = (
                     len(caption) > 200 and caption.count(". ") >= 3
-                    and not re.match(r"^(fig(?:ure)?\.?|table|scheme|chart|supplement|图|表)\b",
+                    and not re.match(r"^(?:(?:fig(?:ure)?\.?|table|scheme|chart|supplement)\b|[图表]\s*\d)",
                                      caption, re.I))
                 if lower_start or prose_like:
                     body_text, caption = caption, ""
@@ -807,11 +885,14 @@ def _build_ir(blocks: list[dict], images_dir: str) -> list[ProcessedBlock]:
                 content=caption,
                 caption=caption,
                 img_src=img_path,
+                merged_image=block.get("_pdf_png") if isinstance(block.get("_pdf_png"), bytes) else None,
                 img_new_name="",  # 稍后由 _assign_figure_numbers 填充
                 page_idx=page_idx,
                 bbox=block.get("bbox"),
                 src_page=page_idx,
             ))
+            for note in notes:
+                result.append(ProcessedBlock("media_note", content=note, src_page=page_idx))
             if body_text:
                 result.append(ProcessedBlock("paragraph", content=body_text,
                                              page_idx=page_idx, src_page=page_idx))
@@ -867,8 +948,40 @@ def _build_ir(blocks: list[dict], images_dir: str) -> list[ProcessedBlock]:
             else:
                 result.append(ProcessedBlock("paragraph", content=text, src_page=page_idx))
 
-    _ensure_references_heading(result)
     return result
+
+
+def process_xml_content(content_list: list[dict], abstract: str = "") -> list[ProcessedBlock]:
+    """保留出版方声明的结构，复用正文 IR、公式和脚注处理，不执行 PDF 的裁切与重排。"""
+    blocks = _build_ir(content_list, "", xml=True)
+    if abstract and not any(b.kind == "heading" and b.content.lower() in ("abstract", "摘要")
+                            for b in blocks):
+        blocks[:0] = [ProcessedBlock("heading", content="Abstract"),
+                      ProcessedBlock("paragraph", content=_normalize_inline(abstract))]
+
+    # 一个 XML 图元素已是一幅图，不能把相邻的无编号图当成后图的子图。
+    names = set()
+    for i, block in enumerate(blocks, 1):
+        if block.kind not in ("image", "table_image"):
+            continue
+        prefix = "table" if block.kind == "table_image" else "fig"
+        m = re.match(r"^(?:Fig(?:ure)?\.?|Table|Scheme)\s*(\d+(?:\.\d+)*)\b"
+                     r"[\s:.]*(.*)$", block.caption, re.I | re.S)
+        if m:
+            number, caption = m.groups()
+            label = "Table" if prefix == "table" else "Figure"
+            block.content = f"{label} {number}" + (f": {caption}" if caption else "")
+            stem = prefix + number.replace(".", "-")
+        else:
+            stem = f"{prefix}X{i}"
+        ext = Path(block.img_src).suffix
+        name = stem + ext
+        if name.lower() in names:
+            name = f"{stem}-x{i}{ext}"
+        names.add(name.lower())
+        block.img_new_name = name
+    _assign_table_numbers(blocks)
+    return blocks
 
 
 def _ensure_references_heading(blocks: list[ProcessedBlock]) -> None:
@@ -880,9 +993,15 @@ def _ensure_references_heading(blocks: list[ProcessedBlock]) -> None:
     first_ref = next((i for i, b in enumerate(blocks) if b.kind == "reference"), None)
     if first_ref is None:
         return
-    for b in blocks[:first_ref]:
-        if b.kind == "heading" and _is_reference_heading(b.content):
-            return
+    explicit = next((i for i, b in enumerate(blocks)
+                     if b.kind == "heading" and _is_reference_heading(b.content)), None)
+    if explicit is not None:
+        # 正式文献表之前整段无编号的误标文本仍在原位显示，不串入文献卡片。
+        early = [b for b in blocks[:explicit] if b.kind == "reference"]
+        if not any(_REF_NUM_RE.match(b.content) for b in early):
+            for b in early:
+                b.kind = "paragraph"
+        return
     # 紧邻前驱（跳过页码锚点）是 "References" 类段落 → 升级为标题
     j = first_ref - 1
     while j >= 0 and blocks[j].kind == "page_anchor":
@@ -898,8 +1017,9 @@ def _ensure_references_heading(blocks: list[ProcessedBlock]) -> None:
 
 def _is_reference_heading(text: str) -> bool:
     """判断是否是参考文献标题"""
-    lower = text.lower().rstrip(":.")
-    return lower in ("references", "references and notes", "bibliography", "works cited")
+    lower = text.lower().strip().rstrip(":.：。")
+    return lower in ("references", "references and notes", "bibliography", "works cited",
+                     "literature cited", "参考文献")
 
 
 # 脚注符号标记（作者邮箱等无编号脚注）：\* / † / $^{\dagger}$ 等
@@ -924,6 +1044,17 @@ def _parse_footnote_num(text: str) -> tuple[int | None, str]:
     return None, text
 
 
+def _media_notes(block: dict, caption: str) -> list[str]:
+    """保留图表附注（单位、实验条件、图例等），不把它们当成带编号的页脚注。"""
+    notes = block.get(block["type"] + "_footnote") or []
+    result = []
+    for raw in ([notes] if isinstance(notes, str) else notes):
+        note = _normalize_inline(raw.strip())
+        if note and note not in caption and note not in result:
+            result.append(note)
+    return result
+
+
 def _extract_caption(block: dict) -> str:
     """从图片/图表块提取 caption"""
     # 优先 chart_caption，再 image_caption
@@ -933,7 +1064,7 @@ def _extract_caption(block: dict) -> str:
 
     # 合并所有 caption 行
     parts = []
-    for cap in captions:
+    for cap in ([captions] if isinstance(captions, str) else captions):
         cap = _normalize_inline(cap.strip())
         # 跳过单字母标记（如 "A", "B", "C", "D"）
         if len(cap) <= 2 and cap.isalpha():
@@ -952,22 +1083,28 @@ def _extract_caption(block: dict) -> str:
     return " ".join(parts)
 
 
-# 图注行起首形态（"Figure 3: " / "FIG. 5. " / "Fig. 12.4: "；面板字母
-# "Fig. 3a" 与句中引用 "Fig. 7)." 因编号后不跟 ". "/": " 而不命中）
+# 编号后有分隔符、面板字母或大写首词。大小写不敏感仅限 Fig 前缀，
+# 区别于 "Figure 3 shows ..." 等正文句。无分隔符的形态还需要图片佐证。
 _FIG_CAP_START_RE = re.compile(
-    r"^(?:Fig(?:ure)?\.?|FIG\.?)\s*\d+(?:\.\d+)*\s*[\.\:]\s", re.I)
+    r"^(?i:Fig(?:ure)?\.?)\s*(\d+(?:\.\d+)*)"
+    r"(?:\s*([.:|])\s+|\s+(?=\(?[a-zA-Z]\)\s|[a-z]\s+[A-Z]|[A-Z]))")
 
 
 def _extract_table_caption(block: dict) -> str:
     """从表格块提取 caption（table_caption 列表合并；剥离页脚噪声前缀与续表标记）"""
     captions = block.get("table_caption") or []
     parts = []
-    for c in captions:
+    for c in ([captions] if isinstance(captions, str) else captions):
         # 剥离 RSC 页脚前缀（"Published on ... Downloaded on ..."）
         c = re.sub(r"^(?:(?:Published|Downloaded) on\s+[^.]*\.\s*)+", "", c.strip())
         # 去续表标记（"Table 1 (Contd.)" → "Table 1"）
         c = _TABLE_CONT_RE.sub("", c).strip()
-        if c and not _is_junk_caption(c):
+        c = re.sub(r"\s*[\r\n]+\s*", " ", c)
+        # 表注经常被 OCR 拆成短标题和跨栏长说明。保留已编号标题后的说明，
+        # 仍过滤出版水印。
+        continuation = (parts and _table_num(parts[0])
+                        and not any(p.search(c) for p in _TABLE_JUNK_CAPTION_RES))
+        if c and (not _is_junk_caption(c) or continuation):
             parts.append(c)
     return " ".join(parts)
 
@@ -1020,6 +1157,8 @@ def _table_num(caption: str) -> str | None:
 
 
 def _is_junk_caption(cap: str) -> bool:
+    if re.match(r"^(?:Table|Tab\.?|表)\s*[.:]?\s*\d+", cap, re.I):
+        return False
     return len(cap) > 200 or any(p.search(cap) for p in _TABLE_JUNK_CAPTION_RES)
 
 
@@ -1177,7 +1316,9 @@ def _assign_table_numbers(blocks: list[ProcessedBlock]) -> None:
     cited: set[str] = set()
     for b in blocks:
         if b.kind in ("paragraph", "heading"):
-            for m in re.finditer(r"\bTable\s+(\d+)", b.content or ""):
+            for m in re.finditer(r"\bTable\s+(\d{1,6})(?!\d)", b.content or ""):
+                if _SUPPLEMENT_PREFIX.search(b.content[:m.start()]):
+                    continue
                 cited.add(m.group(1))
     pool = sorted((int(n) for n in cited - used))
     for b in blocks:
@@ -1300,6 +1441,8 @@ def _post_process(blocks: list[ProcessedBlock]) -> list[ProcessedBlock]:
     for block in blocks:
         if block.kind == "page_anchor":
             if last_was_anchor:
+                # 连续空页常来自已并入前表的续页。下一块属于最后那个页码。
+                result[-1] = block
                 continue
             last_was_anchor = True
             result.append(block)
@@ -1327,7 +1470,12 @@ _ALPHA_NUM_RE = re.compile(r"^[A-Z]\.\s+\S")
 
 # 图注中的图编号正则（"Fig. 1" / "Figure 3" / 章节式小数编号 "Fig. 12.4"）
 # 尾部负向断言只排数字："Figure 5."（点后随标题）与 "(Figure 2A)"（图版字母）都要命中
-_FIG_NUM_RE = re.compile(r"\bFig(?:ure|\.)?\s*(\d+(?:\.\d+)*)(?!\d)", re.IGNORECASE)
+_FIG_NUM_RE = re.compile(r"(?:\bFig(?:ure|\.)?|^图)\s*(\d+(?:\.\d+)*)(?!\d)", re.IGNORECASE)
+_SUPPLEMENT_PREFIX = re.compile(
+    r"\b(?:supplementary|supplemental|extended\s+data|supp[l]?\.?)\s*$", re.I)
+_SEPARATE_FIG_RE = re.compile(
+    r"^(?:(?:Scheme|Chart)\s+\d+|(?:Extended Data|Supplementary)\s+Fig|Fig(?:ure|\.)?\s+S\d+)",
+    re.I)
 
 
 def _clean_spaced_heading(text: str) -> str:
@@ -1520,26 +1668,37 @@ def _split_figure_legends(blocks: list[ProcessedBlock]) -> list[ProcessedBlock]:
     """
     out = []
     prev_para = None  # (page_idx, content) 最近的正文段落（跨页断句守卫用）
+    image_pages = {b.page_idx for b in blocks if b.kind == "image"}
+    in_captions = False
     for b in blocks:
+        if b.kind == "heading":
+            # 稿件集中列图注时，某一条偶被标为章节标题；保留图号和说明原位。
+            if in_captions and _FIG_CAP_START_RE.match(b.content):
+                b.kind = "paragraph"
+            else:
+                in_captions = b.content.strip().lower().rstrip(":") in ("figure captions", "figure legends")
         if b.kind != "paragraph":
             out.append(b)
             continue
         t = b.content.strip()
+        page = b.src_page if b.src_page is not None else b.page_idx
         # 形态 1：独立图注块（"Figure 7." / "Fig. 1." 都算——Science 系用缩写，
         # 只认 Figure 会把游离图注漏掉，图组被后一个编号图注错吞）
-        m = re.match(r"^(?:Figure|Fig\.?)\s+(\d+(?:\.\d+)*)[\.\:]\s+(\S.*)$", t, re.S)
-        if m and len(m.group(2)) > 40:
+        m = _FIG_CAP_START_RE.match(t)
+        if m and (m[2] or page in image_pages) and len(t) - m.end() > 40:
             # 跨页断句守卫：页首块且上一段句未完结（不以 .!? 等收尾）时，
             # "Fig. N." 是上一句的句中引用而非图注起点（yang2021 实证：
             # "…photon energies of ‖跨页‖ Fig. 3. These data…" 幻影图注
             # 引发同号双写、整幅重裁被碎片覆盖）。保持段落不转换
-            if (prev_para is not None and b.page_idx > prev_para[0]
+            caption = t[m.end():].strip()
+            if (m[2] == "." and prev_para is not None and page > prev_para[0]
+                    and not re.match(r"^\(?[A-Za-z]\)\s", caption)
                     and not re.search(r'[.!?…]["\'\)\]”’]*\s*$', prev_para[1])):
                 out.append(b)
-                prev_para = (b.page_idx, t)
+                prev_para = (page, t)
                 continue
-            nb = ProcessedBlock("fig_caption_text", content=m.group(2).strip(),
-                                page_idx=b.page_idx, src_page=getattr(b, "src_page", None))
+            nb = ProcessedBlock("fig_caption_text", content=caption,
+                                page_idx=page, src_page=b.src_page)
             nb.fig_num = m.group(1)
             out.append(nb)
             continue
@@ -1557,6 +1716,7 @@ def _split_figure_legends(blocks: list[ProcessedBlock]) -> list[ProcessedBlock]:
                 last_word = re.search(r"([A-Za-z]+)$", prefix)
                 is_reference = (
                     (last_word and last_word.group(1).lower() in _INCOMPLETE_ENDING_WORDS)
+                    or _SUPPLEMENT_PREFIX.search(prefix)
                     or re.search(r"(see|cf\.?|as shown|shown|如|见)$", prefix, re.I)
                 )
             else:
@@ -1567,13 +1727,12 @@ def _split_figure_legends(blocks: list[ProcessedBlock]) -> list[ProcessedBlock]:
                                               page_idx=b.page_idx,
                                               src_page=getattr(b, "src_page", None)))
                 nb = ProcessedBlock("fig_caption_text", content=m2.group(2).strip(),
-                                    page_idx=b.page_idx,
-                                    src_page=getattr(b, "src_page", None))
+                                    page_idx=page, src_page=b.src_page)
                 nb.fig_num = m2.group(1)
                 out.append(nb)
                 continue
         out.append(b)
-        prev_para = (b.page_idx, t)
+        prev_para = (page, t)
     return out
 
 
@@ -1616,13 +1775,12 @@ def _assign_figure_numbers(blocks: list[ProcessedBlock]) -> None:
     N 可能带小数（章节式编号 "12.4"），文件名中小数点转连字符（fig12-4.jpg）
     避免不同图编号截断为同一文件名互相覆盖。
     """
-    images = [b for b in blocks if b.kind == "image"]
-    if not images:
-        return
-
     # 检测每个块的图编号与是否为主图注块（编号为字符串，如 "3" / "12.4"）
     def fig_num(b):
-        m = _FIG_NUM_RE.search(b.caption or "")
+        cap = b.caption or ""
+        m = _FIG_NUM_RE.search(cap)
+        if m and _SUPPLEMENT_PREFIX.search(cap[:m.start()]):
+            return None
         return m.group(1) if m else None
 
     def fig_stem(num: str) -> str:
@@ -1632,14 +1790,24 @@ def _assign_figure_numbers(blocks: list[ProcessedBlock]) -> None:
     # 游离编号图注（fig_caption_text）也是组边界——图注编号直接定组号
     # （zhao2020 实证："Fig. 1." 游离图注在面板组之前，不参与归组会导致
     # 面板被下一个编号图组错吞）
-    cap_blocks = [b for b in blocks if b.kind == "fig_caption_text"]
-    cap_by_id = {id(b): b for b in cap_blocks}
-    stream = [b for b in blocks
-              if b.kind == "image" or b.kind == "fig_caption_text"]
+    # 综述中的作者肖像常紧接以同一姓名起首的生平段落。不能把这些照片
+    # 并入下一页的实验图，或用生成的面板字母把姓名覆盖掉。
+    portraits = set()
+    for i, b in enumerate(blocks[:-1]):
+        if (b.kind == "image" and re.fullmatch(r"[A-Z][\w.-]+(?: [A-Z][\w.-]+){1,4}", b.caption or "")
+                and blocks[i+1].kind == "paragraph"
+                and blocks[i+1].content.startswith(b.caption + " ")):
+            portraits.add(id(b))
+    stream = [b for b in blocks if b.kind in ("image", "fig_caption_text")]
     groups = []       # 每组: {"sub": [...], "main": block|None, "num": str|None, "cap": block|None}
     cur = {"sub": [], "main": None, "num": None, "cap": None}
     prev_page = None
     for b in stream:
+        if prev_page is not None and abs(b.page_idx - prev_page) > 1:
+            if cur["sub"] or cur["main"] or cur["cap"]:
+                groups.append(cur)
+            cur = {"sub": [], "main": None, "num": None, "cap": None}
+        prev_page = b.page_idx
         if b.kind == "fig_caption_text":
             n = getattr(b, "fig_num", None)
             if n is None:
@@ -1659,9 +1827,14 @@ def _assign_figure_numbers(blocks: list[ProcessedBlock]) -> None:
                 cur["num"] = n
                 cur["cap"] = b
             continue
-        if prev_page is not None and b.page_idx - prev_page > 1:
-            groups.append(cur)
+        # Scheme 与扩展数据有自己的编号，不能作为下一张正文图的子图。
+        if id(b) in portraits or _SEPARATE_FIG_RE.match(b.caption or ""):
+            if cur["sub"] or cur["main"] or cur["cap"]:
+                groups.append(cur)
+            groups.append({"sub": [b], "main": None, "num": None, "cap": None,
+                           "separate": True})
             cur = {"sub": [], "main": None, "num": None, "cap": None}
+            continue
         n = fig_num(b)
         if n is not None:
             # 编号主图块：当前组已被游离图注占号或已有主图时，先落盘再开新组
@@ -1674,7 +1847,6 @@ def _assign_figure_numbers(blocks: list[ProcessedBlock]) -> None:
             cur = {"sub": [], "main": None, "num": None, "cap": None}
         else:
             cur["sub"].append(b)
-        prev_page = b.page_idx
     if cur["sub"] or cur["main"] or cur["cap"]:
         groups.append(cur)
 
@@ -1710,7 +1882,7 @@ def _assign_figure_numbers(blocks: list[ProcessedBlock]) -> None:
             for j, b in enumerate(subs):
                 ext = Path(b.img_src).suffix if b.img_src else ".png"
                 suffix = letters[j % 26] if len(subs) > 1 else ""
-                b.img_new_name = f"figX{extra_seq}{suffix}{ext}"
+                b.img_new_name = _unique(f"figX{extra_seq}{suffix}{ext}")
                 b.content = b.caption or f"Figure X{extra_seq}"
             continue
 
@@ -1719,7 +1891,8 @@ def _assign_figure_numbers(blocks: list[ProcessedBlock]) -> None:
         if g["cap"] is not None and main is None and subs:
             main = subs.pop(0)
             g["main"] = main
-            main.caption = f"Fig. {num}. {g['cap'].content}"
+            extra = main.panel_detail
+            main.caption = f"Fig. {num}. {g['cap'].content} {extra}".strip()
             g["cap"].kind = "_bound"
 
         # 多图注粘连拆分：主图图注内还含第二个 Fig./FIG. 编号标记（引擎把同页
@@ -1749,6 +1922,8 @@ def _assign_figure_numbers(blocks: list[ProcessedBlock]) -> None:
             letter = b.caption.strip().lower() if (b.caption and len(b.caption.strip()) == 1 and b.caption.strip().isalpha()) else letters[j % 26]
             b.img_new_name = _unique(f"{fig_stem(num)}{letter}{ext}")
             b.content = f"Figure {num} ({letter})"
+            if b.panel_detail:
+                b.content += f": {b.panel_detail}"
 
         # 主图注块
         if main is not None:
@@ -1756,7 +1931,8 @@ def _assign_figure_numbers(blocks: list[ProcessedBlock]) -> None:
             main.img_new_name = _unique(f"{fig_stem(num)}{ext}")
             # 图注格式："Figure N: caption"（去掉 caption 里重复的 "Fig. N"/
             # "Figure N:" 前缀，N 可带小数；分隔符冒号句号都剥，防 "Figure N: : ..."）
-            cap = re.sub(r"^Fig(?:ure|\.)?\s*\d+(?:\.\d+)*\s*[\.\:]?\s*", "", main.caption or "").strip()
+            cap = re.sub(r"^Fig(?:ure|\.)?\s*\d+(?:\.\d+)*\s*[.:|]?\s*", "",
+                         main.caption or "", flags=re.I).strip()
             main.content = f"Figure {num}: {cap}" if cap else f"Figure {num}"
             # caption 同步为 "Figure N: ..." 前缀形态——figure_merger 的真图注
             # 组界判定（_REAL_CAPTION_RE 读 caption 优先）靠它认出主块，
@@ -1784,7 +1960,7 @@ def _assign_figure_numbers(blocks: list[ProcessedBlock]) -> None:
             if ipos >= idx:
                 continue
             g = group_of.get(id(ib))
-            if g is not None and g["num"] is None:
+            if g is not None and g["num"] is None and not g.get("separate"):
                 target = g
             break
         if target is None:
@@ -1794,13 +1970,13 @@ def _assign_figure_numbers(blocks: list[ProcessedBlock]) -> None:
                 if ipos <= idx:
                     continue
                 g = group_of.get(id(ib))
-                if g is not None and g["num"] is None:
+                if g is not None and g["num"] is None and not g.get("separate"):
                     target = g
                 break
         if target is not None:
             gpage = max(x.page_idx for x in ([target["main"]] if target["main"] else []) + target["sub"])
             # 页距过大（图注离图组超过 1 页）不绑
-            if b.page_idx - gpage > 1:
+            if abs(b.page_idx - gpage) > 1:
                 target = None
         if target is None or n is None or n in used:
             # 绑不上：退回正文段落，并还原 "Figure N." 编号前缀
@@ -1811,13 +1987,17 @@ def _assign_figure_numbers(blocks: list[ProcessedBlock]) -> None:
         imgs = ([target["main"]] if target["main"] else []) + target["sub"]
         first = imgs[0]
         ext = Path(first.img_src).suffix if first.img_src else ".png"
-        first.img_new_name = f"fig{n}{ext}"
-        first.content = f"Figure {n}: {b.content}" if b.content else f"Figure {n}"
+        first.img_new_name = _unique(f"{fig_stem(n)}{ext}")
+        details = " ".join(filter(None, [b.content, first.panel_detail]))
+        first.content = f"Figure {n}: {details}" if details else f"Figure {n}"
+        first.caption = first.content
         for j, sb in enumerate(imgs[1:]):
             ext = Path(sb.img_src).suffix if sb.img_src else ".png"
             letter = sb.caption.strip().lower() if (sb.caption and len(sb.caption.strip()) == 1 and sb.caption.strip().isalpha()) else letters[j % 26]
-            sb.img_new_name = f"fig{n}{letter}{ext}"
+            sb.img_new_name = _unique(f"{fig_stem(n)}{letter}{ext}")
             sb.content = f"Figure {n} ({letter})"
+            if sb.panel_detail:
+                sb.content += f": {sb.panel_detail}"
         target["num"] = n
         used.add(n)
         b.kind = "_bound"
@@ -1948,8 +2128,14 @@ def _merge_paragraph_fragments(blocks: list[ProcessedBlock]) -> list[ProcessedBl
                 # 跨页、或中间隔了图/表（句子被插图打断）：需续段信号；
                 # 有信号背书时长度门槛放宽（链式合并会让前块持续增长）
                 need_signal = gap_block or cross_page
+                # 前文以 of/and 等结尾时，旧逻辑会越过整张图把 "Fig. 4. (A) ..."
+                # 拼回前文，图注与编号一起丢失。普通 "of Fig. 4. These ..." 仍准续接。
+                label = _FIG_CAP_START_RE.match(block.content) if gap_block else None
+                is_caption = label and (
+                    label[2] != "." or re.match(r"\(?[a-zA-Z]\)\s", block.content[label.end():]))
                 if (
-                    ((same_page and not need_signal) or (need_signal and _cross_page_ok(prev.content, block.content)))
+                    not is_caption
+                    and ((same_page and not need_signal) or (need_signal and _cross_page_ok(prev.content, block.content)))
                     and len(prev.content) < (4000 if need_signal else 200)
                     and not _ends_terminal(prev.content)
                     and not _LIST_ITEM_RE.match(block.content)

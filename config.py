@@ -66,11 +66,10 @@ MINERU_CHUNK_SIZE = int(_env("MINERU_CHUNK_SIZE", "200"))
 # 论文页数上限：论文几乎不可能超过 200 页，超过即判定为书籍，拒收并提示改走图书馆导入
 MAX_PAPER_PAGES = int(_env("MAX_PAPER_PAGES", "200"))
 
-# 图组并集重裁（figure_merger）：布局检测把一张 Figure 拆碎时，同词干同页块 bbox 并集整幅重裁
+# 图组并集重裁（figure_merger）：布局检测把一张 Figure 拆碎时，同页相邻分图按 bbox 并集重裁
 FIGURE_MERGE = _env_bool("FIGURE_MERGE", True)
 
-# P2.1 参考文献条目结构化（reference_parser）：references.json 落论文目录，
-# 纯增量产物（不动 paper.md 一个字节）；LLM 失败自动降级规则切分，不阻塞转换
+# 只控制 references.json 文件，正文参考文献切分和 #ref-N 锚点始终保留。
 REFS_JSON = _env_bool("REFS_JSON", True)
 
 # P1 原生链接保留（link_extractor）：从源 PDF 提取 link annotations 注入 paper.md

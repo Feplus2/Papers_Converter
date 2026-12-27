@@ -59,6 +59,25 @@ class TestExternalAttribution(unittest.TestCase):
 
 
 class TestContinuityEndToEnd(unittest.TestCase):
+    def test_bare_table_label_with_html(self):
+        body = "# Section\nTable 1 shows results.\n\nTable 1\n\n<table><tr><td>1</td></tr></table>"
+        self.assertEqual(_check_fig_table_continuity(body), [])
+
+    def test_supplementary_numbering_is_independent(self):
+        prose = "Results in Supplementary Table 18 and Extended Data Fig. 7. See Supplementary [Fig. 3](#fig-3)."
+        self.assertEqual(_check_fig_table_continuity(prose), [])
+        self.assertEqual(_check_fig_table_continuity("See Table 1 in Supplementary Information."), [])
+
+    def test_publisher_caption_styles(self):
+        for label in ("TABLE 1 Summary", "Table 1 | Results", "表1 新数据 Table 1 Data"):
+            body = "See Table 1 and Fig. 2.\n\nFIGURE 2 | Methods\n\n" + label
+            self.assertEqual(_check_fig_table_continuity(body), [])
+
+    def test_ocr_outlier_does_not_enumerate_huge_range(self):
+        warnings = _check_fig_table_continuity("See Fig. 1 and Fig. 500000.")
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("范围异常", warnings[0])
+
     def test_zero_tables_all_external_no_warn(self):
         body = ("# Introduction\n\nWe follow the procedure given in Ref. [55], "
                 "whose Table 2 or Table 3 provides the positions.\n\n"

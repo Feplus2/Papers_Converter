@@ -41,7 +41,7 @@ def _is_thinking_rejection(exc: Exception) -> bool:
     if getattr(exc, "status_code", None) != 400:
         return False
     msg = str(exc)
-    return "1210" in msg or "thinking" in msg.lower() or "思考" in msg
+    return any(key in msg.lower() for key in ("1210", "thinking", "思考", "reasoning_effort"))
 
 
 def chat_create(client, **kwargs):

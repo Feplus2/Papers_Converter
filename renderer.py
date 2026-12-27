@@ -15,6 +15,7 @@ import yaml
 
 from content_processor import ProcessedBlock
 from link_extractor import block_anchor_id
+from paper_output import HTML_IMAGE_RE
 
 logger = logging.getLogger(__name__)
 
@@ -74,9 +75,28 @@ def render_paper(
     # 渲染正文
     body_str = _render_body(blocks, images_source_dir, images_out_dir,
                             link_anchors=link_anchors)
+    if images_source_dir and "<img" in body_str.lower():
+        media = {}
+
+        def copy_cell_image(m):
+            src = m[2][len("images/"):]
+            ext = Path(src).suffix.lower()
+            if ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".tif", ".tiff", ".bmp"):
+                return m[0]
+            if src not in media:
+                name = f"table-cell-{len(media) + 1}{ext}"
+                _copy_image(images_source_dir, src, images_out_dir, name)
+                media[src] = name
+            return f"{m[1]}images/{media[src]}{m[3]}"
+
+        body_str = HTML_IMAGE_RE.sub(copy_cell_image, body_str)
+    if source_xml and images_source_dir:
+        # 行内图随段落输出，不会进入下面的 image 块复制分支。
+        for name in set(re.findall(r"!\[inline\]\(images/(inline-\d+\.[A-Za-z0-9]+)\)", body_str)):
+            _copy_image(images_source_dir, name, images_out_dir, name)
 
     # 组合最终文档
-    doc = frontmatter_str + "\n" + body_str
+    doc = re.sub(r"\r\n?", "\n", frontmatter_str + "\n" + body_str)
 
     # 写入文件（UTF-8 + LF）
     paper_md_path = paper_dir / "paper.md"
@@ -100,7 +120,7 @@ def render_paper(
         # copyfile 只拷数据不带模式位，避免把源文件的只读属性传进产物
         shutil.copyfile(source_pdf, dst)
 
-    logger.info(f"  输出: {paper_md_path}")
+    logger.debug(f"  输出: {paper_md_path}")
     return paper_md_path
 
 
@@ -161,6 +181,20 @@ def _render_frontmatter(metadata: dict) -> str:
     return f"---\n{yaml_str}---\n"
 
 
+def _copy_image(images_source_dir: Path, src: str, images_out_dir: Path, name: str):
+    """只在解析产物 images 目录内找图，兼容历史纯文件名和子目录两种路径。"""
+    root = images_source_dir.resolve()
+    relative = Path(src.replace("\\", "/"))
+    if (not relative.anchor and ".." not in relative.parts and ":" not in src
+            and name and Path(name).name == name and name not in (".", "..")):
+        for candidate in (root / relative.name, root / relative):
+            path = candidate.resolve()
+            if path.is_relative_to(root) and path.is_file():
+                shutil.copyfile(path, images_out_dir / name)
+                return
+    logger.warning(f"  图片未找到或路径无效: {src}")
+
+
 def _render_body(
     blocks: list[ProcessedBlock],
     images_source_dir: Path | None,
@@ -171,6 +205,7 @@ def _render_body(
     lines = []
     prev_kind = None
     emitted_anchors: set = set()  # 锚点去重：同 id 只发射第一次（重复标题/重号图）
+    legend_count = 0
 
     def _anchor_line(block) -> str | None:
         """P1 锚点：块在链接目标集合内且未发射过 → 行内 HTML 锚点标记"""
@@ -186,8 +221,8 @@ def _render_body(
         # 段落间距控制
         if block.kind in ("heading", "page_anchor") and prev_kind and prev_kind != "page_anchor":
             lines.append("")
-        elif block.kind == "paragraph" and prev_kind in (
-                "paragraph", "reference", "table", "image", "table_image", "footnote"):
+        elif block.kind in ("paragraph", "media_note") and prev_kind in (
+                "paragraph", "media_note", "reference", "table", "image", "table_image", "footnote"):
             lines.append("")
         elif block.kind == "reference" and prev_kind:
             # 每条引用各自成段（连续裸行会被 CommonMark 软换行合并成一个巨型段落）
@@ -208,7 +243,10 @@ def _render_body(
             prefix = "#" * min(block.level, 6)
             lines.append(f"{prefix} {block.content}")
 
-        elif block.kind == "paragraph":
+        elif block.kind in ("paragraph", "media_note"):
+            anchor = _anchor_line(block)
+            if anchor:
+                lines.append(anchor)
             # 单行书写
             text = block.content.replace("\n", " ").strip()
             lines.append(text)
@@ -234,16 +272,11 @@ def _render_body(
             if anchor:
                 lines.append(anchor)
             # 复制图片
-            if images_source_dir and block.img_src:
-                src_path = images_source_dir / Path(block.img_src).name
-                if not src_path.exists():
-                    # 尝试直接用 img_src 作为相对路径
-                    src_path = images_source_dir / block.img_src
-                if src_path.exists():
-                    dst_path = images_out_dir / block.img_new_name
-                    shutil.copy2(src_path, dst_path)
-                else:
-                    logger.warning(f"  图片未找到: {block.img_src}")
+            if getattr(block, "merged_image", None):
+                (images_out_dir / block.img_new_name).write_bytes(block.merged_image)
+            elif images_source_dir and block.img_src:
+                _copy_image(images_source_dir, block.img_src, images_out_dir,
+                            block.img_new_name)
 
             # Markdown 图片语法：alt 只留短标签（如 "Figure 2"），完整图注
             # 作为同段落内的正文文本行（软换行分隔，与 MinerU 产物格式对齐），
@@ -269,6 +302,13 @@ def _render_body(
                 lines.append(caption)
 
         elif block.kind == "equation":
+            if getattr(block, "legend_png", None):
+                legend_count += 1
+                name = f"legend-{legend_count}.png"
+                (images_out_dir / name).write_bytes(block.legend_png)
+                lines.append(f"![Figure legend](images/{name})")
+                prev_kind = block.kind
+                continue
             anchor = _anchor_line(block)
             if anchor:
                 lines.append(anchor)

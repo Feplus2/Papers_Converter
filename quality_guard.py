@@ -75,9 +75,14 @@ def find_degenerate_loop(body: str) -> DegenerateFinding | None:
         if len(line) < MIN_LINE_LEN:
             continue
         sig = _to_signature(line)
-        # 步进抽样起点，命中即可，不需要穷举
-        for start in range(0, len(sig) - MAX_PERIOD * MIN_REPEATS + 1, START_STEP):
-            for p in range(MIN_PERIOD, MAX_PERIOD + 1):
+        # 只需留出最低跨度；按最长周期留 500 字符会漏掉短行和行尾。
+        for start in range(0, len(sig) - MIN_SPAN + 1, START_STEP):
+            limit = min(MAX_PERIOD, (len(sig) - start) // MIN_REPEATS)
+            # 至少前 MIN_PERIOD 个字符必须在下一周期重现。
+            prefix = sig[start:start + MIN_PERIOD]
+            for p in range(MIN_PERIOD, limit + 1):
+                if not sig.startswith(prefix, start + p):
+                    continue
                 repeats = _count_repeats(sig, start, p)
                 if repeats >= MIN_REPEATS and repeats * p >= MIN_SPAN:
                     return DegenerateFinding(
@@ -129,8 +134,9 @@ def _content_list_text(blocks: list) -> str:
             s = b.get(key)
             if s:
                 lines.append(str(s).replace("\n", " "))
-        for key in ("image_caption", "table_caption"):
-            for s in b.get(key) or []:
+        for key in ("image_caption", "table_caption", "list_items"):
+            items = b.get(key) or []
+            for s in ([items] if isinstance(items, str) else items):
                 if s:
                     lines.append(str(s).replace("\n", " "))
     return "\n".join(lines)

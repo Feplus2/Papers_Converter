@@ -93,7 +93,9 @@ class PaddleOcrProvider:
 
         # 取结果并转换
         _report("下载解析结果...", 0.8)
-        text = requests.get(json_url, timeout=180).text
+        result = requests.get(json_url, timeout=180)
+        result.raise_for_status()
+        text = result.content.decode("utf-8-sig")
         pages = []
         for line in text.strip().split("\n"):
             if line.strip():
@@ -131,11 +133,12 @@ class PaddleOcrProvider:
         image_keys = page["markdown"].get("images") or {}
 
         def find_key(bbox) -> str | None:
-            pat = f"box_{bbox[0]}_{bbox[1]}_{bbox[2]}_{bbox[3]}"
-            for k in image_keys:
-                if pat in k:
-                    return k
-            return None
+            if len(bbox) != 4:
+                return None
+            # 末坐标 9 不能命中 90。重复坐标不随意择一，以免串图。
+            suffix = "box_" + "_".join(str(v) for v in bbox)
+            matches = [k for k in image_keys if Path(k).stem.endswith(suffix)]
+            return matches[0] if len(matches) == 1 else None
 
         raws = []
         for b in page["prunedResult"]["parsing_res_list"]:
@@ -143,7 +146,7 @@ class PaddleOcrProvider:
             img_name = ""
             img_url = None
             if label in ("chart", "image", "table_image"):
-                key = find_key(b.get("block_bbox") or [0, 0, 0, 0])
+                key = find_key(b.get("block_bbox") or [])
                 if key:
                     img_name = f"p{page_idx:03d}_{Path(key).name}"
                     img_url = image_keys[key]

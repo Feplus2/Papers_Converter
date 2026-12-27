@@ -11,6 +11,7 @@ import unittest
 from article_boundary import (
     LEAD_TRIM_MIN_PRE_CHARS,
     apply_article_boundary,
+    trim_next_article_column,
     trim_post_references_tail,
     trim_pre_title_content,
 )
@@ -46,7 +47,48 @@ def _dirty_lead_blocks() -> list:
     ]
 
 
+class TestSharedLastPage(unittest.TestCase):
+    def setUp(self):
+        self.left = [
+            dict(type="text", text=_TITLE, text_level=1, page_idx=0),
+            dict(type="text", text="Experimental", text_level=1, page_idx=1, bbox=[5, 7, 35, 12]),
+            dict(type="text", text="Data from the target article.", page_idx=1, bbox=[5, 13, 45, 30]),
+            *[dict(type="ref_text", text=f"[{n}] Author.", page_idx=1, bbox=[5, 30+n, 45, 31+n])
+              for n in (1, 2, 3)]]
+        self.right = [
+            dict(type="text", text="A different study of polymer films", text_level=1,
+                 page_idx=1, bbox=[55, 6, 90, 15]),
+            dict(type="text", text="By Ann Smith and Simon Park", page_idx=1, bbox=[55, 16, 90, 20]),
+            dict(type="text", text="The next paper starts.", page_idx=1, bbox=[55, 21, 90, 30])]
+        self.noise = [dict(type="footer", text=f"DOI: 10.1002/{n}", page_idx=n) for n in (0, 1)]
+        self.blocks = [self.left[0], self.right[0], *self.left[1:], *self.right[1:]]
+
+    def test_interleaved_title_precedes_experimental(self):
+        self.assertEqual(trim_next_article_column(self.blocks, self.noise, _TITLE, "10.1002/0"),
+                         self.left)
+
+    def test_ambiguous_shared_page_keeps_both_columns(self):
+        for noise, title, doi in [(self.noise[:1], _TITLE, "10.1002/0"),
+                                  (self.noise, "Some other sufficiently long title", "10.1002/0"),
+                                  (self.noise, _TITLE, "10.1002/1")]:
+            self.assertIs(trim_next_article_column(self.blocks, noise, title, doi), self.blocks)
+        for block, field, value in [(self.right[1], "text", "Author contributions"),
+                                    (self.right[2], "bbox", None),
+                                    (self.left[2], "bbox", [5, 13, 95, 30])]:
+            old, block[field] = block[field], value
+            self.assertIs(trim_next_article_column(
+                self.blocks, self.noise, _TITLE, "10.1002/0"), self.blocks)
+            block[field] = old
+
+
 class TestLeadTrim(unittest.TestCase):
+    def test_previous_bibliography_before_chemical_title(self):
+        title = "A new Y$_{3}$ Al$_{5}$ O$_{12}$ phase produced by flame spray"
+        heading = r"A New $Y_{3}Al_{5}O_{12}$ Phase Produced by Flame Spray\*\*"
+        blocks = [B("reference", f"[{n}] " + "Previous article. " * 8)
+                  for n in range(1, 5)] + [B("heading", heading), B("paragraph", "Body.")]
+        self.assertEqual(trim_pre_title_content(blocks, title), blocks[-2:])
+
 
     def test_dirty_lead_trimmed_at_title_anchor(self):
         blocks = _dirty_lead_blocks()
@@ -95,6 +137,31 @@ class TestLeadTrim(unittest.TestCase):
 
 
 class TestTailTrim(unittest.TestCase):
+    def test_methods_and_continued_reference_list_are_not_a_new_paper(self):
+        for title, kind in [("Methods", "paragraph"), ("Appendix G: Results", "paragraph"),
+                            ("Review article", "reference"), ("J. He et al.", "reference"),
+                            ("References", "reference")]:
+            with self.subTest(title=title):
+                blocks = [B("heading", _TITLE), B("heading", "References"),
+                          B("reference", "[1] A."), B("heading", title), B(kind, "More.")]
+                self.assertEqual(trim_post_references_tail(blocks), blocks)
+
+    def test_synthesized_references_never_trigger_trim(self):
+        from content_processor import process_content
+        blocks = process_content([
+            {"type": "text", "text_level": 1, "text": _TITLE},
+            {"type": "ref_text", "text": "Pd/Al2O3 and other catalysts"},
+            {"type": "text", "text_level": 1, "text": "1.2. Scope of the review"},
+            {"type": "text", "text": "Material that must survive.", "page_idx": 12},
+            {"type": "text", "text_level": 1, "text": "References", "page_idx": 49},
+            {"type": "ref_text", "text": "[1] Authors, Journal.", "page_idx": 49},
+        ], title=_TITLE)
+        self.assertEqual([b.content for b in blocks if b.kind == "reference"],
+                         ["[1] Authors, Journal."])
+        self.assertIn("Material that must survive.", [b.content for b in blocks])
+        self.assertIn("Pd/Al2O3 and other catalysts", [b.content for b in blocks])
+        self.assertEqual(sum(b.content == "References" for b in blocks), 1)
+
 
     def test_next_article_after_references_trimmed(self):
         blocks = [

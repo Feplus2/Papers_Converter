@@ -11,6 +11,17 @@ import re
 import unicodedata
 
 
+def safe_slug(value: str) -> str:
+    """仅接受单个目录名，排除 Windows 设备名和内部缓存目录。"""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", value).strip().rstrip(". ")
+    if name.casefold() == "_staging" or re.fullmatch(
+            r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", name.split(".")[0].strip(), re.I):
+        return ""
+    if len(name) > 80:
+        return name[:72] + "-" + hashlib.sha256(name.encode()).hexdigest()[:7]
+    return name
+
+
 def _transliterate(text: str) -> str:
     """将拉丁系 Unicode 文本近似转为 ASCII（去掉重音符号等）。"""
     nfkd = unicodedata.normalize("NFKD", text)
@@ -106,7 +117,7 @@ def generate_slug(metadata: dict) -> str:
     # citekey 优先（Zotero/Better BibTeX 权威标识）；清理文件系统不安全字符
     citekey = (metadata.get("citekey") or "").strip()
     if citekey:
-        slug = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", citekey).strip()
+        slug = safe_slug(citekey)
         if slug:
             return slug
 
@@ -131,4 +142,4 @@ def generate_slug(metadata: dict) -> str:
         base = slug if (slug and not slug.isdigit()) else "paper"
         slug = f"{base}{h}"
 
-    return slug or "untitled"
+    return safe_slug(slug) or "untitled"

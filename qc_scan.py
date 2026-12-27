@@ -1,16 +1,15 @@
-# 产物质量扫描器（验收门禁）：对 output/ 全量做机械异常检查
-# 用法: .venv/Scripts/python qc_scan.py [output_dir]
+"""扫描已渲染论文。默认只报告，--strict 可用于自动化验收。"""
+import argparse
 import json
 import re
-import sys
+from collections import Counter
 from pathlib import Path
 
-from content_processor import _can_merge_tables, _clean_paragraph
-import config
+import yaml
 
-out = Path(sys.argv[1] if len(sys.argv) > 1 else "output")
-# 表组对账的"源"：解析缓存目录（ZOTERO_PARSED_DIR / PARSED_DIR 配置）
-parsed = config.PARSED_DIR
+from content_processor import _can_merge_tables, _clean_paragraph
+from qc_paper import _ANCHOR_RE, _MEDIA_RE, _detached_figures, _link_issues, _missing_images
+import config
 
 _NOISE = {"header", "footer", "page_number", "aside_text"}
 
@@ -48,81 +47,131 @@ def _table_groups(data: list) -> int:
     return groups
 
 
-# 源数据索引：zotero_key -> 统计（解析缓存目录不存在时跳过表组对账）
-src = {}
-if parsed.exists():
-    for d in parsed.iterdir():
-        if not d.is_dir():
-            continue
-        cls = list(d.glob("*_content_list.json"))
-        if not cls:
-            continue
-        try:
-            data = json.load(open(cls[0], encoding="utf-8"))
-        except Exception:
-            continue
-        src[d.name] = {"table_groups": _table_groups(data)}
-else:
-    print(f"提示: 解析缓存目录不存在（{parsed}），跳过表组对账"
-          "（经 ZOTERO_PARSED_DIR 配置）")
+def _check_references(paper: Path, body: str) -> list[str]:
+    path = paper / "references.json"
+    if not path.exists():
+        return []
+    try:
+        payload = json.loads(path.read_text("utf-8"))
+        refs = payload["references"]
+        if not isinstance(refs, list) or not all(isinstance(r, dict) for r in refs):
+            raise ValueError("references 不是条目列表")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [f"references.json 无效: {exc}"]
+    issues = []
+    if payload.get("count") != len(refs):
+        issues.append("references.json 的 count 与条目数不一致")
+    anchors = set(_ANCHOR_RE.findall(body))
+    missing = {f"ref-{r['n']}" for r in refs if r.get("n") is not None} - anchors
+    if missing:
+        issues.append(f"参考文献缺少正文锚点: {len(missing)} 条")
+    numbers = Counter(r["n"] for r in refs if type(r.get("n")) is int and r["n"] > 0)
+    repeated = sorted(n for n, count in numbers.items() if count > 1)
+    if repeated:
+        issues.append(f"参考文献编号重复（请核对附录）: {repeated[:12]}")
+    if len(numbers) >= 5 and max(numbers) - min(numbers) <= len(numbers) + 50:
+        gaps = [n for n in range(min(numbers), max(numbers)) if n not in numbers]
+        if gaps:
+            issues.append(f"参考文献编号中断: {gaps[:12]}")
+    return issues
 
-# slug 目录 -> zotero_key（从 frontmatter 读）
-issues = []
-n_files = 0
-for paper in sorted(out.iterdir()):
-    md = paper / "paper.md"
-    if not paper.is_dir() or not md.exists():
-        continue
-    n_files += 1
-    text = md.read_text(encoding="utf-8")
-    name = paper.name
 
-    fm = {}
-    m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
-    if m:
-        for line in m.group(1).splitlines():
-            mm = re.match(r"^([a-zA-Z_-]+):\s*(.*)$", line)
-            if mm:
-                fm[mm.group(1)] = mm.group(2).strip().strip("'\"")
-    zkey = fm.get("zotero_key", "")
-
-    # 1) 必填字段
-    if not fm.get("abstract"):
-        issues.append((name, "frontmatter abstract 为空"))
-    if not fm.get("date"):
-        issues.append((name, "frontmatter date 为空"))
-    if not fm.get("container-title"):
-        issues.append((name, "container-title 缺失"))
-
-    # 2) 表格数量对账（跨页续表算一组，与 converter 合并判据一致）
-    n_tbl_out = text.count("<table>")
-    n_tbl_src = src.get(zkey, {}).get("table_groups")
-    if n_tbl_src is not None and n_tbl_out < n_tbl_src:
-        issues.append((name, f"表格缺失: 源 {n_tbl_src} 组 产出 {n_tbl_out}"))
-
-    # 3) 图片重名 & 残留标签 & 行尾
-    imgs = list((paper / "images").glob("*")) if (paper / "images").exists() else []
-    if len({f.name for f in imgs}) != len(imgs):
-        issues.append((name, "images 重名"))
-    if "<sup>" in text or "<sub>" in text:
-        issues.append((name, "残留 sup/sub 标签"))
+def scan_paper(paper: Path, parsed: Path | None = None) -> list[str]:
+    try:
+        # read_text 会把 CRLF 自动转成 LF，检查原始字节才有意义。
+        text = (paper / "paper.md").read_bytes().decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        return [f"paper.md 无法读取: {exc}"]
+    issues = []
     if "\r" in text:
-        issues.append((name, "存在 CR 字符"))
-    if "$^{\\*}" in text:
-        issues.append((name, "非法脚注上标 $^{\\*}$"))
+        issues.append("存在 CR 字符")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    match = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    if not match:
+        return issues + ["缺少 YAML frontmatter 或分隔符错误"]
+    try:
+        fm = yaml.safe_load(match[1])
+        if not isinstance(fm, dict):
+            raise ValueError("非键值映射")
+    except (yaml.YAMLError, ValueError) as exc:
+        return issues + [f"frontmatter 解析失败: {exc}"]
+    body = text[match.end():]
+    if not body.strip():
+        issues.append("正文为空")
+    for field in ("title", "abstract", "date", "container-title"):
+        if not str(fm.get(field) or "").strip():
+            issues.append(f"frontmatter {field} 为空")
 
-    # 4) 结构 sanity：H1 过多（>12 疑似压平/编号异常）、无 H1
-    h1 = len(re.findall(r"^# ", text, re.M))
+    key = str(fm.get("zotero_key") or "")
+    if parsed and key and key not in (".", "..") and Path(key).name == key:
+        src = next((parsed / key).glob("*_content_list.json"), None)
+        if src:
+            try:
+                expected = _table_groups(json.loads(src.read_text("utf-8")))
+                tables = len(re.findall(r"<table\b", body, re.I))
+                if tables < expected:
+                    issues.append(f"表格缺失: 源 {expected} 组 产出 {tables}")
+            except (OSError, AttributeError, TypeError, ValueError) as exc:
+                issues.append(f"源表格无法核对: {exc}")
+
+    issues += _missing_images(body, paper)
+    issues += _link_issues(body)
+    issues += _detached_figures(body)
+    issues += _check_references(paper, body)
+    # 磁盘目录不会出现两个同名文件，应查两个图块是否引用了同一路径。
+    names = [n.casefold() for n in _MEDIA_RE.findall(body) if not n.startswith("images/inline-")]
+    for name, count in Counter(names).items():
+        if count > 1:
+            issues.append(f"多个图块共用同一文件: {name} ({count})")
+    if (paper / "source.xml").is_file():
+        # 出版社外链图在离线转换时可保留图注和目标锚点。Markdown 没有
+        # 坏路径，但图版本身仍缺失，应与真实本地图一起接受核查。
+        captions = re.findall(
+            r'^<a id="fig-[\d.]+"></a>\s*(?:Fig(?:ure)?\.?|Scheme)\s*\d+', body, re.I | re.M)
+        if captions:
+            issues.append(f"XML 仅保留图注，缺少图版: {len(captions)} 处")
+        if re.search(r"\[图: |\[公式 [^\]]*\]", body):
+            issues.append("XML 图像或公式存在文本占位")
+    # HTML 表格中的上下标是合法结构，转换为 Markdown 行内数学反而会显示源码。
+    prose = re.sub(r"<table\b[^>]*>.*?</table>", "", body, flags=re.I | re.S)
+    if re.search(r"<su[bp]>", prose, re.I):
+        issues.append("残留 sup/sub 标签")
+    if "$^{\\*}" in body:
+        issues.append("非法脚注上标 $^{\\*}$")
+    h1 = len(re.findall(r"^# ", body, re.M))
     if h1 == 0:
-        issues.append((name, "无 H1"))
+        issues.append("无 H1")
     elif h1 > 12:
-        issues.append((name, f"H1 过多 ({h1})"))
+        issues.append(f"H1 过多 ({h1})")
+    return issues
 
-print(f"扫描 {n_files} 篇")
-print(f"异常 {len(issues)} 条")
-from collections import Counter
-c = Counter(i[1].split(":")[0] for i in issues)
-for k, v in c.most_common():
-    print(f"  {k}: {v}")
-for name, msg in issues[:60]:
-    print(f"    {name}: {msg}")
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output_dir", type=Path, nargs="?", default=Path("output"))
+    parser.add_argument("--strict", action="store_true", help="有提示或没有论文时返回非零退出码")
+    parser.add_argument("--json", action="store_true", help="输出全部检查结果为 JSON")
+    args = parser.parse_args(argv)
+    out = args.output_dir
+    if not out.is_dir():
+        parser.error(f"找不到输出目录: {out}")
+    parsed = config.PARSED_DIR if config.PARSED_DIR.is_dir() else None
+    papers = [out] if (out / "paper.md").is_file() else sorted(
+        p for p in out.iterdir() if p.name != "_staging" and (p / "paper.md").is_file())
+    issues = [(paper.name, msg) for paper in papers for msg in scan_paper(paper, parsed)]
+    if args.json:
+        print(json.dumps({"papers": len(papers), "issues": issues,
+                          "parsed_dir_available": bool(parsed)}, ensure_ascii=False))
+    else:
+        if not parsed:
+            print("提示: 未找到解析缓存，跳过表组对账（经 ZOTERO_PARSED_DIR 配置）")
+        print(f"扫描 {len(papers)} 篇\n异常 {len(issues)} 条")
+        for k, v in Counter(msg.split(":")[0] for _, msg in issues).most_common():
+            print(f"  {k}: {v}")
+        for name, msg in issues[:60]:
+            print(f"    {name}: {msg}")
+    return int(args.strict and (not papers or bool(issues)))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

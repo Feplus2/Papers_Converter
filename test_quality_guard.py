@@ -63,6 +63,13 @@ def _wide_table(cols: int = 12, rows: int = 30) -> str:
 
 
 class TestFindDegenerateLoop(unittest.TestCase):
+    def test_min_span_and_tail(self):
+        self.assertIsNone(find_degenerate_loop("fire " * 59))
+        self.assertIsNotNone(find_degenerate_loop("fire " * 60))
+        f = find_degenerate_loop("Preface. 1" * 24 + "fire " * 60)
+        self.assertIsNotNone(f)
+        self.assertIn("fire", f.preview)
+
     def test_fire_synthetic_hits(self):
         body = "Some intro paragraph.\n\n" + "fire " * 200 + "\n\nTrailing."
         f = find_degenerate_loop(body)
@@ -118,14 +125,21 @@ class TestFindDegenerateLoop(unittest.TestCase):
 
     def test_normal_samples_no_hit(self):
         for md in NORMAL_MDS:
-            if not md.exists():
-                self.skipTest("SageRead 正常样本不在本机")
             with self.subTest(file=md):
+                if not md.exists():
+                    self.skipTest("SageRead 正常样本不在本机")
                 self.assertIsNone(
                     find_degenerate_loop(md.read_text(encoding="utf-8")))
 
 
 class TestCheckStagingDir(unittest.TestCase):
+    def test_list_item_hit(self):
+        with tempfile.TemporaryDirectory() as d:
+            blocks = [{"type": "list", "list_items": ["Normal text", "fire " * 61]}]
+            (Path(d) / "paper_content_list.json").write_text(
+                json.dumps(blocks), encoding="utf-8")
+            self.assertIsNotNone(check_staging_dir(d))
+
     def test_md_hit(self):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "paper.md").write_text(
@@ -169,6 +183,38 @@ class TestPageCompleteness(unittest.TestCase):
 
     def test_full_pages_no_hit(self):
         self.assertFalse(_check_page_completeness(self._body(5), 5))
+
+    def test_duplicate_and_impossible_markers_do_not_inflate_count(self):
+        self.assertTrue(_check_page_completeness(self._body(3) + "\n" + self._body(3)
+                                                 + "\n<!-- page: 99 -->", 5))
+
+    def test_verify_table_continuation_before_retry(self):
+        import fitz
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "source.pdf"
+            values = [f"Sample {i:03d} material {i*i:05d} capacity {i*83:04d}" for i in range(28)]
+            with fitz.open() as doc:
+                for i in range(5):
+                    page = doc.new_page()
+                    if i == 3:
+                        page.insert_text((50, 60), "\n".join(values))
+                doc.save(pdf)
+            md = self._body(3) + "\n<table><tr><td>{}</td></tr></table>"
+            self.assertTrue(_check_page_completeness(md.format("small table"), 5, pdf))
+            self.assertFalse(_check_page_completeness(md.format(" ".join(values)), 5, pdf))
+
+    def test_publisher_terms_alone_on_last_page(self):
+        import fitz
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "source.pdf"
+            with fitz.open() as doc:
+                for _ in range(3):
+                    page = doc.new_page()
+                page.insert_text((50, 20), "View the article online\nreprints-and-permissions\nTerms of service")
+                doc.save(pdf)
+            md = "<!-- page: 2 -->"
+            self.assertTrue(_check_page_completeness(md, 3))
+            self.assertFalse(_check_page_completeness(md, 3, pdf))
 
     def test_unknown_pdf_pages_skipped(self):
         # 没有 PDF 页数时无法对照，不查（返回空）

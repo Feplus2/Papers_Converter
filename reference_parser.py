@@ -3,9 +3,8 @@
 施工依据：SageRead 仓库 docs/paper-link-rebuild-plan.md 的 P2.1 与关键澄清。
 参考文献区的结构锚定在 content_processor 已完成（reference 块），本模块：
 
-1. 规则预切分：reference 块 → 条目列表。行首编号（[N] / N. / N)）认条目起点，
-   无编号块按悬挂缩进启发式并入上一条；块内多条目按编号标记切分，
-   切分点须编号单调递增（防条目正文里的 [5] 被误当新条目）。
+1. 规则预切分：reference 块 → 条目列表。行首编号与相邻编号互证，容忍缺号和
+   双栏错序；块内的点号/裸编号须连号，防页码、卷号被误当新条目。
    编号解析复用 link_extractor._REF_NUM_RE——references.json 的 n 与
    paper.md 的 #ref-N 锚点同源，阅读器据此把卡片对上条目。
 2. 辅助模型批量提取字段（禁思考，JSON 数组）：{n, raw, title, authors[],
@@ -13,13 +12,15 @@
    规则切分（title=raw，year 用正则尽力而为），不阻塞转换。
 3. DOI 确定性正则层（10\\.\\d{4,9}/\\S+ 从 raw 提取）与 LLM 结果互校，
    冲突以正则为准；LLM 给出的 doi 也要过同一正则形态校验（防幻觉）。
-4. references.json 落在论文目录（与 paper.md 同级），纯增量产物，
-   不触碰 paper.md 一个字节。无参考文献区 → 不产文件、不报错。
+4. references.json 与 paper.md 共用切分结果和编号。无参考文献区时不产文件。
 """
 
 import json
 import logging
 import re
+import unicodedata
+from collections import Counter
+from copy import copy
 from pathlib import Path
 
 import config
@@ -28,18 +29,12 @@ from link_extractor import _REF_NUM_RE
 
 logger = logging.getLogger(__name__)
 
-# 条目起点（复用 _REF_NUM_RE 语义："[12] " / "12. " / "12) " / "12 X. Y.,"）
-_ENTRY_START_RE = _REF_NUM_RE
-# 块内多条目的切分候选："[N] "（无序容忍双栏交错）；". N. " 与 ". N "（裸编号）
-# 须严格连号（挡页码/卷号伪起点，madler '390. VDI Verlag' 实测）
-_MARK_BRACKET_RE = re.compile(r"\[(\d{1,4})\]\s+(?=[A-Z\"'(])")
-_MARK_DOT_RE = re.compile(r"(?<=\.\s)(\d{1,4})\.\s+(?=[A-Z])")
-_MARK_BARE_RE = re.compile(r"(?<=\.\s)(\d{1,4})\s+(?=[A-Z])")
-# 块首条目起点同样要求编号后接大写形态（防续行块以 [5] 引文开头被当成新条目；
-# 裸编号形态 RSC 式 "1 J. Y. Hwang, ..."，wang2024 实测）
-_ENTRY_START_STRICT_RE = re.compile(
-    r"^\s*(?:\[(\d{1,4})\]\s+(?=[A-Z\"'(])|(\d{1,4})[.\)]\s+(?=[A-Z\"'(])"
-    r"|(\d{1,4})\s+(?=[A-Z]))")
+# 块内候选比块首更保守：点号/裸编号只接受句末或换行后的连续编号。
+_INLINE_MARK_RE = re.compile(
+    r"\[(\d{1,4})\]\.?\s*|(?:(?<=\.\s)|(?<=\n))"
+    r"(?:\((\d{1,4})\)|(\d{1,4})[.)]|(\d{1,4}))\s+")
+_AUTHOR_PREFIX_RE = re.compile(
+    r"""(?:["'“‘]|\((?!\d)|[a-z][.)]|(?:de|da|du|del|van|von|der|dos|di|le|la)\s|https?://)""")
 # DOI 确定性正则层（字符集明确，零幻觉）；尾部标点不在 DOI 内
 _DOI_RE = re.compile(r"10\.\d{4,9}/[^\s\"'<>\[\]]+")
 _DOI_FULL_RE = re.compile(r"^10\.\d{4,9}/\S+$")
@@ -84,7 +79,7 @@ def _clean_title(title, raw: str) -> str | None:
     t = re.sub(r"\s+", " ", str(title or "")).strip()
     if not t:
         return None
-    t = re.sub(r"^\s*(?:\[\d{1,4}\]|\d{1,4}[.\)])\s+", "", t)  # 枚举前缀
+    t = re.sub(r"^\s*(?:\[\d{1,4}\]\.?|\(\d{1,4}\)|\d{1,4}[.)])\s+", "", t)
     t = re.split(r"\[\s*arXiv\s*:", t, flags=re.I)[0]         # [arXiv:...] 截断
     t = t.strip().strip('"').strip()
     t = t.rstrip(".,;:[]() \t\"'")
@@ -92,75 +87,158 @@ def _clean_title(title, raw: str) -> str | None:
         return None
     # raw 复读判定：raw 过同款前缀/尾部清洗后仍一致 → 不是真标题
     r = re.sub(r"\s+", " ", raw).strip()
-    r = re.sub(r"^\s*(?:\[\d{1,4}\]|\d{1,4}[.\)])\s+", "", r)
+    r = re.sub(r"^\s*(?:\[\d{1,4}\]\.?|\(\d{1,4}\)|\d{1,4}[.)])\s+", "", r)
     r = re.split(r"\[\s*arXiv\s*:", r, flags=re.I)[0].strip().rstrip(".,;:[]() \t\"'")
     if t == r:
         return None
     return t
 
 
-def split_reference_entries(blocks: list) -> list[dict]:
-    """reference 块 → 条目列表 [{"n": int|None, "raw": str}]。
+def _looks_like_author(text: str) -> bool:
+    """兼容带重音的首字母、中文姓名、姓氏前缀、子条目 a) 及 URL。"""
+    text = text.lstrip()
+    return bool(text) and (text[0].isupper() or "\u3400" <= text[0] <= "\u9fff"
+                           or _AUTHOR_PREFIX_RE.match(text) is not None)
 
-    切分规则：块首/块内的编号标记认条目起点。防误切靠"编号后接大写形态"
-    （条目首部是作者姓氏，"citing [5] here" 这类句中引文不匹配）——
-    不做编号单调要求：双栏文献列表被引擎交错输出时（[3] 片段先于 [2] 出现）
-    条目起点本就乱序，单调闸门会误并真条目（宇宙弦实测）。
-    无编号块并入上一条（悬挂缩进续行）；无历史条目时记 n=None。
-    """
+
+def _comparison_key(text: str) -> str:
+    """仅供原文比对，写回仍用 PDF 字符。"""
+    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+
+
+def _native_gap(text, left, right, lo, hi, style):
+    """要求同页、同款、唯一、顺序连续，左侧整条和右侧作者前缀都能和 OCR 对上。"""
+    marks = [m for m in re.finditer(_REF_NUM_RE.pattern, text, re.M)
+             if m.lastindex == style]
+    selected = [m for m in marks if lo <= int(m[style]) <= hi]
+    if [int(m[style]) for m in selected] != list(range(lo, hi + 1)):
+        return []
+    if marks.index(selected[-1]) - marks.index(selected[0]) != hi - lo:
+        return []
+    start, second, end = selected[0], selected[1], selected[-1]
+    left_key = _comparison_key(left)
+    if len(left_key) < 16 or _comparison_key(text[start.start():second.start()]) != left_key:
+        return []
+    prefix = _comparison_key(_REF_NUM_RE.sub("", right))[:16]
+    if len(prefix) != 16 or not _comparison_key(text[end.end():]).startswith(prefix):
+        return []
+    raw = []
+    for m, nxt in zip(selected[1:], selected[2:]):
+        entry = " ".join(text[m.start():nxt.start()].split())
+        if not (30 <= len(entry) <= 1800 and _looks_like_author(text[m.end():nxt.start()])
+                and re.search(r"\b(?:1[5-9]|20)\d{2}\b", entry)
+                and not re.search(r"[\x00-\x1f\ufffd<>]", entry)):
+            return []
+        raw.append(entry)
+    return raw
+
+
+def _restore_gaps(blocks: list, source_pdf: Path) -> list:
+    """仅补同页漏掉的一两条。已有脚注、公式、异页或无法逐字核对的残段一律不动。"""
+    numbered = [(i, int(m[m.lastindex]), m.lastindex) for i, b in enumerate(blocks)
+                if b.kind == "reference" and (m := _REF_NUM_RE.match(b.content or ""))]
+    counts = Counter(n for _, n, _ in numbered)
+    gaps = [(i, j, lo, hi, style) for (i, lo, style), (j, hi, other)
+            in zip(numbered, numbered[1:])
+            if style == other and hi - lo in (2, 3) and counts[lo] == counts[hi] == 1
+            and not any(counts[n] for n in range(lo + 1, hi))
+            and blocks[i].src_page is not None and blocks[i].src_page == blocks[j].src_page
+            and all(b.kind == "reference" and b.src_page == blocks[i].src_page
+                    for b in blocks[i+1:j])]
+    if not gaps:
+        return blocks
+    import fitz
+
+    result = list(blocks)
+    pages = {}
+    with fitz.open(source_pdf) as doc:
+        # 倒序替换，后面的插入不影响前面的位置。
+        for i, j, lo, hi, style in reversed(gaps):
+            page = blocks[i].src_page
+            if not 0 <= page < len(doc):
+                continue
+            if page not in pages:
+                pages[page] = doc[page].get_text()
+            raw = _native_gap(pages[page], blocks[i].content, blocks[j].content, lo, hi, style)
+            if not raw:
+                continue
+            tail = _comparison_key(" ".join(b.content for b in blocks[i+1:j]))
+            if j > i + 1 and (len(tail) < 20 or not _comparison_key(raw[-1]).endswith(tail)):
+                continue
+            # PDF 的脚注、段落可能就是 OCR 错分的同一条，不能再插一份。
+            if any(b.src_page == page and b.kind != "reference"
+                   and (m := _REF_NUM_RE.match(b.content or "")) and lo < int(m[m.lastindex]) < hi
+                   for b in blocks):
+                continue
+            additions = []
+            for text in raw:
+                part = copy(blocks[i])
+                part.content = text
+                part.bbox = None
+                additions.append(part)
+            result[i+1:j] = additions
+            logger.info("  PDF 第 %d 页文字层补齐参考文献 %s", page+1, list(range(lo+1, hi)))
+    return result
+
+
+def structure_references(blocks: list, source_pdf: Path | None = None) -> tuple[list, list[dict]]:
+    """同时生成可逐条挂锚的块序列和条目列表。仅拆粘连条目，保留源页和原文顺序。"""
+    refs = [(b, b.content.strip()) for b in blocks if b.kind == "reference" and b.content]
+    starts = [_REF_NUM_RE.match(t) for _, t in refs]
+    # 点号/裸编号缺一条不能让余下数百条失联。同款编号在其他块首有相邻号
+    # 才允许重新接上；孤立的页码、年份等仍并入上一条。
+    seen_starts = {(m.lastindex, int(m[m.lastindex])) for m in starts if m}
     entries: list[dict] = []
-    last_dot = 0  # 点号式（"N. "）与裸编号（"N X. Y.,"）条目须严格连号（跨块延续）；
-    # 括号式（"[N] "）不做连号要求——双栏文献列表被引擎交错输出时
-    # 括号条目起点本就乱序（宇宙弦实测），由大写形态闸门防句中引文误切
-    for b in blocks:
-        if b.kind != "reference":
-            continue
-        text = (b.content or "").strip()
-        if not text:
-            continue
-        # 收集切分点：块首（严格形态）+ 块内编号标记
-        marks = []  # (位置, n, 是否连号式)
-        m0 = _ENTRY_START_STRICT_RE.match(text)
-        if m0:
-            if m0.group(1) is not None:
-                marks.append((0, int(m0.group(1)), False))
-            elif m0.group(2) is not None and int(m0.group(2)) == last_dot + 1:
-                marks.append((0, int(m0.group(2)), True))
-            elif m0.group(3) is not None and int(m0.group(3)) == last_dot + 1:
-                marks.append((0, int(m0.group(3)), True))
-        for m in _MARK_BRACKET_RE.finditer(text):
-            if m.start() > 0:
-                marks.append((m.start(), int(m.group(1)), False))
-        for m in _MARK_DOT_RE.finditer(text):
-            pos = m.start(1)
-            if int(m.group(1)) == last_dot + 1 \
-                    and all(pos != mk[0] for mk in marks):
-                marks.append((pos, int(m.group(1)), True))
-        for m in _MARK_BARE_RE.finditer(text):
-            pos = m.start(1)
-            if int(m.group(1)) == last_dot + 1 \
-                    and all(pos != mk[0] for mk in marks):
-                marks.append((pos, int(m.group(1)), True))
-        marks.sort()
-        if not marks:
+    replacements = {}
+    last, last_style = 0, None
+    for (block, text), start in zip(refs, starts):
+        marks = []
+        if start:
+            style = start.lastindex
+            n = int(start[style])
+            adjacent = (style, n-1) in seen_starts or (style, n+1) in seen_starts
+            isolated_gap = (style, n-2) in seen_starts and (style, n+2) in seen_starts
+            author = _looks_like_author(text[start.end():])
+            # (2020) 是 APA 年份的常见形态。双侧连号时容忍 OCR 把姓氏首字母写成小写。
+            surrounded = (style, n-1) in seen_starts and (style, n+1) in seen_starts
+            if (author and (style == 1 or n == last + 1 or
+                            (n < 1900 and (style == 2 or adjacent or isolated_gap)))
+                    or (n < 1900 and surrounded and text[start.end():].strip())):
+                marks.append((0, n))
+                last, last_style = n, style
+        for m in _INLINE_MARK_RE.finditer(text):
+            if m.start() == 0 or not _looks_like_author(text[m.end():]):
+                continue
+            n = int(m[m.lastindex])
+            # 不能把期刊卷号当条目，如 "[8] ... J. Chem. 9 (2018) 676–682."
+            if (m[1] or (n == last + 1 and last_style == m.lastindex)) and (
+                    m.lastindex, n) not in seen_starts:
+                marks.append((m.start(), n))
+                last, last_style = n, m.lastindex
+        # 一块以续行开头、块内又有新条目时，前缀也必须保留。
+        prefix = text[:marks[0][0]].strip() if marks else text
+        if prefix:
             if entries:
-                entries[-1]["raw"] += " " + text  # 悬挂缩进续行
+                entries[-1]["raw"] += " " + prefix
             else:
-                entries.append({"n": None, "raw": text})
-            continue
-        for k, (pos, n, is_dot) in enumerate(marks):
-            end = marks[k + 1][0] if k + 1 < len(marks) else len(text)
+                entries.append({"n": None, "raw": prefix})
+        pieces = [prefix] if prefix else []
+        for k, (pos, n) in enumerate(marks):
+            end = marks[k+1][0] if k+1 < len(marks) else len(text)
             raw = text[pos:end].strip()
-            if len(raw) < 6:
-                continue  # 碎片（如孤立 "]"）不收
+            pieces.append(raw)
             entries.append({"n": n, "raw": raw})
-            if is_dot:
-                last_dot = n
+        if len(pieces) > 1:
+            replacements[id(block)] = []
+            for piece in pieces:
+                part = copy(block)
+                part.content = piece
+                replacements[id(block)].append(part)
     # 精确去重（末页重复文献列表等版面伪影：同 n 同文只留第一份）
     seen = set()
     deduped = []
     for e in entries:
-        key = (e["n"], e["raw"][:40])
+        key = (e["n"], e["raw"])
         if key in seen:
             continue
         seen.add(key)
@@ -181,7 +259,21 @@ def split_reference_entries(blocks: list) -> list[dict]:
                 deduped[-1]["raw"] += " " + text
             else:
                 deduped.append({"n": None, "raw": text})
-    return deduped
+    if replacements:
+        blocks = [part for b in blocks for part in replacements.get(id(b), [b])]
+    if source_pdf:
+        try:
+            restored = _restore_gaps(blocks, source_pdf)
+            if restored != blocks:
+                return structure_references(restored)
+        except Exception as exc:
+            logger.warning("  原文核对失败，保留 OCR 参考文献: %s", exc)
+    return blocks, deduped
+
+
+def split_reference_entries(blocks: list) -> list[dict]:
+    """只取条目列表，调用者原有的块不变。"""
+    return structure_references(blocks)[1]
 
 
 # ============================================================
@@ -343,7 +435,11 @@ def prepare_references(blocks: list, use_llm: bool = True) -> dict | None:
 
     须在链接注入之前调用（raw 取未注入链接语法的净文本）。
     """
-    entries = split_reference_entries(blocks)
+    return references_payload(split_reference_entries(blocks), use_llm)
+
+
+def references_payload(entries: list[dict], use_llm: bool = True) -> dict | None:
+    """复用锚点阶段的切分结果，避免两次切分。"""
     if not entries:
         return None
     refs, source = build_references(entries, use_llm=use_llm)

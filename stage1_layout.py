@@ -97,7 +97,8 @@ def clean_text(content: str) -> str:
     """剥离 HTML 包裹与 markdown 标题标记，规范化公式，清掉字面 \\n
     （PaddleOCR 表格单元格内残留的字面换行符）。"""
     text = _DIV_RE.sub("", content or "")
-    return normalize_math(text).replace("\\n", " ").strip()
+    # 不拆开 \nu、\nabla、\neq 等 LaTeX 命令。
+    return re.sub(r"(?<!\\)\\n(?![A-Za-z])", " ", normalize_math(text)).strip()
 
 
 def is_url(content: str) -> bool:

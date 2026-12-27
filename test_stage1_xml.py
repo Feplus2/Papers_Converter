@@ -15,6 +15,8 @@ fixtures（data/xml_fixtures/）：
   5. convert_xml 端到端（--no-llm）：paper.md 契约字段 + $$..$$ 公式 + 图 + references.json
 """
 import json
+import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -28,10 +30,11 @@ import stage1_xml  # noqa: E402
 FIXTURES = Path(__file__).resolve().parent / "data" / "xml_fixtures"
 
 
-def _parse_to_staging(name: str):
+def _parse_to_staging(cls, name: str):
     tmp = tempfile.mkdtemp()
+    cls.addClassCleanup(shutil.rmtree, tmp)
     staging = Path(tmp) / "staging"
-    cl_path = stage1_xml.parse(FIXTURES / name, staging)
+    cl_path = stage1_xml.parse(FIXTURES / name, staging, allow_remote=False)
     blocks = json.loads(cl_path.read_text(encoding="utf-8"))
     meta = json.loads((staging / "xml_meta.json").read_text(encoding="utf-8"))
     refs = json.loads((staging / "xml_references.json").read_text(encoding="utf-8"))
@@ -93,7 +96,7 @@ class TestMathmlToLatex(unittest.TestCase):
 class TestJatsSample(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.blocks, cls.meta, cls.refs, cls.staging = _parse_to_staging("jats_mathml_sample.xml")
+        cls.blocks, cls.meta, cls.refs, cls.staging = _parse_to_staging(cls, "jats_mathml_sample.xml")
 
     def test_meta_fields(self):
         self.assertEqual(self.meta["doi"], "10.9999/jsf.2026.010101")
@@ -163,7 +166,7 @@ class TestJatsSample(unittest.TestCase):
 class TestElsevierSample(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.blocks, cls.meta, cls.refs, cls.staging = _parse_to_staging("elsevier_sample.xml")
+        cls.blocks, cls.meta, cls.refs, cls.staging = _parse_to_staging(cls, "elsevier_sample.xml")
 
     def test_flavor_and_meta(self):
         # detect_flavor 直测
@@ -185,6 +188,11 @@ class TestElsevierSample(unittest.TestCase):
         self.assertIn("$\\sqrt{v}$", texts)
         # ce:inf 下标（单字符用紧凑形态 _b，PDF 路径同款）
         self.assertIn("R<sub>b</sub>", texts)
+
+    def test_heading_depth(self):
+        headings = {b["text"]: b["text_level"] for b in self.blocks if "text_level" in b}
+        self.assertEqual(headings["Introduction"], 1)
+        self.assertEqual(headings["Electrochemical tests"], 2)
 
     def test_table_and_figures(self):
         tables = [b for b in self.blocks if b["type"] == "table"]
@@ -208,7 +216,7 @@ class TestElsevierSample(unittest.TestCase):
 class TestRealPmc(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.blocks, cls.meta, cls.refs, cls.staging = _parse_to_staging("PMC11209695.xml")
+        cls.blocks, cls.meta, cls.refs, cls.staging = _parse_to_staging(cls, "PMC11209695.xml")
 
     def test_meta(self):
         self.assertEqual(self.meta["doi"], "10.1021/acsomega.4c00921")
@@ -252,8 +260,9 @@ class TestConvertXmlEndToEnd(unittest.TestCase):
     def setUpClass(cls):
         import pipeline
         cls.tmp = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(shutil.rmtree, cls.tmp)
         cls.paper_md = pipeline.convert_xml(
-            FIXTURES / "jats_mathml_sample.xml", cls.tmp, use_llm=False)
+            FIXTURES / "jats_mathml_sample.xml", cls.tmp, offline=True)
         if cls.paper_md is None:
             raise AssertionError("convert_xml 失败")
 
@@ -265,7 +274,7 @@ class TestConvertXmlEndToEnd(unittest.TestCase):
         self.assertIn("- name: Anna B. Müller", text)
         self.assertIn("abstract: >-", text)
         self.assertIn("container-title: Journal of Synthetic Fixtures", text)
-        self.assertNotIn("\r\n", text)  # LF 归一（契约 §四）
+        self.assertNotIn(b"\r", self.paper_md.read_bytes())  # read_text 会自动转换 CRLF
 
     def test_body_structure(self):
         text = self.paper_md.read_text(encoding="utf-8")
@@ -314,6 +323,158 @@ class TestConvertXmlEndToEnd(unittest.TestCase):
             capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[:500])
         self.assertTrue(out.exists())
+
+
+class TestXmlIntegrity(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def convert(self, path):
+        import pipeline
+        result = pipeline.convert_xml(path, self.root / "out", offline=True)
+        self.assertIsNotNone(result)
+        return result
+
+    def test_disable_references_json_keeps_xml_links_and_removes_stale_file(self):
+        from unittest.mock import patch
+        import config
+        source = FIXTURES / "PMC10955900.xml"
+        with patch.object(config, "REFS_JSON", True):
+            path = self.convert(source)
+        before = path.read_bytes()
+        self.assertTrue(path.with_name("references.json").is_file())
+        with patch.object(config, "REFS_JSON", False):
+            self.assertEqual(path, self.convert(source))
+        self.assertFalse(path.with_name("references.json").exists())
+        self.assertIn(b'id="ref-1"', before)
+        self.assertEqual(before, path.read_bytes())
+
+    def test_pmc_end_to_end_all_references_and_link_destinations(self):
+        for filename, count, images, links in [
+            ("PMC10955900.xml", 34, 9, 103), ("PMC11209695.xml", 26, 12, 41),
+        ]:
+            with self.subTest(filename=filename):
+                path = self.convert(FIXTURES / filename)
+                text = path.read_text(encoding="utf-8")
+                self.assertEqual(text.count("\n# References\n"), 1)
+                self.assertIn("\n# Abstract\n", text)
+                self.assertNotIn("$^{[", text)
+                self.assertNotIn("](#fig-1)]", text)
+                anchors = re.findall(r'<a id="([^"]+)"></a>', text)
+                targets = re.findall(r"\]\(#([^)]+)\)", text)
+                self.assertEqual(len(targets), links)
+                self.assertEqual(len(anchors), len(set(anchors)))
+                self.assertFalse(set(targets) - set(anchors))
+                self.assertEqual(sum(a.startswith("fig-") for a in anchors), images)
+                refs = json.loads(path.with_name("references.json").read_text("utf-8"))
+                self.assertEqual(refs["count"], count)
+                for r in refs["references"]:
+                    self.assertIn(f'<a id="ref-{r["n"]}"></a>[{r["n"]}]', text)
+                if filename == "PMC11209695.xml":
+                    self.assertEqual(refs["references"][0]["doi"], "10.19799/j.cnki.2095-4239.2020.0111")
+                    self.assertIn("\n# Theoretical Analysis", text)
+                    self.assertIn("\n## Model Creation", text)
+
+    def test_long_title_keeps_image_base_and_inline_graphics(self):
+        package = self.root / "source"
+        package.mkdir()
+        shutil.copyfile(FIXTURES / "graphic.png", package / "picture one.png")
+        src = package / ("paper" * 12 + ".xml")
+        src.write_text("""<article><body><sec><title>Methods</title>
+            <p>See <xref ref-type="fig" rid="fig1">Figure 1</xref>.
+            Symbol <inline-formula><inline-graphic href="picture one.png"/></inline-formula>.</p>
+            </sec><fig><label>Figure 1</label><caption><title>Label</title><p>Details</p></caption>
+            <graphic href="missing.jpg"/><graphic href="picture one.png"/></fig>
+            <disp-formula><tex-math>a=b</tex-math></disp-formula></body>
+            <back><app-group><app><title>Appendix</title><p>First.</p>
+            <sec><title>Data</title><sec><title>Units</title><p>Last.</p></sec></sec>
+            </app></app-group></back></article>""", encoding="utf-8")
+        path = self.convert(src)
+        text = path.read_text("utf-8")
+        self.assertIn("[Figure 1](#fig-1)", text)
+        self.assertIn('<a id="fig-1"></a>', text)  # 无 ref-list 仍有图锚
+        self.assertIn("Figure 1: Label Details", text)
+        self.assertIn("a=b", text)
+        self.assertIn("### Units", text)
+        self.assertIn("First.", text)
+        self.assertEqual(text.count("Last."), 1)
+        images = re.findall(r"!\[[^]]*\]\((images/[^)]+)\)", text)
+        self.assertEqual(len(images), 2)
+        for name in images:
+            self.assertEqual((path.parent / name).read_bytes(), (FIXTURES / "graphic.png").read_bytes())
+
+    def test_graphics_stay_in_xml_package(self):
+        package = self.root / "article"
+        package.mkdir()
+        outside = self.root / "sample.png"
+        shutil.copyfile(FIXTURES / "graphic.png", outside)
+        for href in ("sample.png", "../sample.png", r"..\sample.png", str(outside)):
+            self.assertIsNone(stage1_xml._resolve_graphic(href, package))
+
+    def test_reparse_packaged_source_without_original_graphics(self):
+        import pipeline
+        xml = self.root / "article.xml"
+        xml.write_text("""<article><body>
+          <p>Expression <inline-graphic href="a/shared.png"/>.</p>
+          <fig><label>Figure 1</label><graphic href="a/shared.png"/></fig>
+          <fig><label>Figure 2</label><graphic href="b/shared.png"/></fig>
+          <table-wrap><label>Table 1</label><graphic href="b/shared.png"/>
+            <table-wrap-foot><fn><label>*</label><p>All values in mV.</p></fn></table-wrap-foot>
+          </table-wrap></body></article>""", encoding="utf-8")
+        for folder in ("a", "b"):
+            dest = self.root / folder
+            dest.mkdir()
+            (dest / "shared.png").write_bytes(folder.encode())
+        path = self.convert(xml)
+        snapshot = lambda d: {p.relative_to(d): p.read_bytes() for p in d.rglob("*") if p.is_file()}
+        original = snapshot(path.parent)
+        self.assertEqual((path.parent / "images/fig1.png").read_bytes(), b"a")
+        self.assertEqual((path.parent / "images/fig2.png").read_bytes(), b"b")
+        self.assertIn("All values in mV.", path.read_text("utf-8"))
+        for i in range(2):
+            source = path.with_name("source.xml")
+            self.assertEqual(source.read_bytes(), xml.read_bytes())
+            path = pipeline.convert_xml(source, self.root / f"again{i}", offline=True)
+            self.assertEqual(snapshot(path.parent), original)
+        source.write_bytes(xml.read_bytes() + b"\n")
+        self.assertEqual(stage1_xml._source_media(source, source.parent), {})
+
+    def test_chinese_surname_and_pinyin_slug(self):
+        path = self.root / "中文.xml"
+        path.write_text("""<article><front><article-meta>
+            <title-group><article-title>材料物理研究</article-title></title-group>
+            <contrib-group><contrib contrib-type="author"><name>
+            <surname>王</surname><given-names>佳</given-names></name></contrib></contrib-group>
+            <pub-date><year>2026</year></pub-date></article-meta></front>
+            <body><p>中文正文。</p></body></article>""", encoding="utf-8")
+        md = self.convert(path)
+        self.assertIn("name: 王佳", md.read_text("utf-8"))
+        self.assertEqual(md.parent.name, "wang2026cailiao")
+        self.assertEqual(stage1_xml._author_name(ET.fromstring(
+            "<name name-style='eastern'><surname>Wang</surname><given-names>Jia</given-names></name>")),
+            "Wang, Jia")
+
+    def test_declared_encoding_and_entities(self):
+        for encoding in ["gb18030", "utf-8", "utf-16"]:
+            path = self.root / "article.xml"
+            text = f'<?xml version="1.0" encoding="{encoding}"?><article>中文&nbsp;样本</article>'
+            path.write_bytes(text.encode(encoding))
+            self.assertEqual(stage1_xml.load_xml(path).text, "中文\xa0样本")
+
+    def test_elsevier_caption_once_even_when_links_unavailable_or_duplicated(self):
+        path = self.root / "multiple.xml"
+        path.write_text("""<article><iteminfo/><sections><section><section-title>Methods</section-title>
+          <figure><label>Fig. 1</label><caption>Lost local image</caption></figure>
+          <figure><label>Fig. 2</label><caption>Multiple formats</caption>
+            <link href="missing.jpg"/><link href="graphic.png"/></figure>
+        </section></sections></article>""", encoding="utf-8")
+        shutil.copyfile(FIXTURES / "graphic.png", self.root / "graphic.png")
+        text = self.convert(path).read_text("utf-8")
+        self.assertEqual(text.count("Lost local image"), 1)
+        self.assertEqual(text.count("Multiple formats"), 1)
+        self.assertIn("images/fig2.png", text)
 
 
 if __name__ == "__main__":

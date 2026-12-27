@@ -19,6 +19,51 @@ def _ref_blocks(*texts: str) -> list:
 
 
 class TestSplit(unittest.TestCase):
+    def test_inline_number_after_line_break_needs_same_style_and_next_number(self):
+        entries = rp.split_reference_entries(_ref_blocks(
+            "1. Chen. Title [CrossRef]\n2. Barker. Other\n5. Brown\n(3) Chen"))
+        self.assertEqual([e["n"] for e in entries], [1, 2])
+        self.assertTrue(entries[-1]["raw"].endswith("5. Brown\n(3) Chen"))
+
+    def test_numbered_references_resume_after_gap_or_out_of_order_column(self):
+        blocks = _ref_blocks(
+            "1. García, A. Large study.", "2. de la Fuente, M. Another study.",
+            "4. İ Aktitiz, Title.", "3. Ş. Öztürk, Title.",
+            "6. Lee, K. Another study.", "7. Lin, C. More results.")
+        self.assertEqual([e["n"] for e in rp.split_reference_entries(blocks)],
+                         [1, 2, 4, 3, 6, 7])
+
+    def test_parenthesis_and_inline_entries_keep_page_and_anchors(self):
+        from link_extractor import block_anchor_id
+        text = "(1) Alpha, A. Title. (2) Beta, B. Title. (3) Chen, L. Title."
+        orig = ProcessedBlock("reference", content=text, src_page=9)
+        blocks, entries = rp.structure_references([orig])
+        self.assertEqual([e["n"] for e in entries], [1, 2, 3])
+        self.assertEqual([block_anchor_id(b) for b in blocks], ["ref-1", "ref-2", "ref-3"])
+        self.assertTrue(all(b.src_page == 9 for b in blocks))
+        self.assertEqual(" ".join(b.content for b in blocks), text)
+        self.assertEqual(orig.content, text)
+
+    def test_brackets_particles_and_continuation_before_second_entry(self):
+        entries = rp.split_reference_entries(_ref_blocks(
+            "[1]. A. Papers, Book", "Press, 2010. [2]X. Yin, Article.",
+            "[3] a) L. Wu, Article.", "[4] 张三，钠电池研究。"))
+        self.assertEqual([e["n"] for e in entries], [1, 2, 3, 4])
+        self.assertTrue(entries[0]["raw"].endswith("Book Press, 2010."))
+
+    def test_volume_and_apa_year_are_not_new_entries(self):
+        blocks = _ref_blocks("[8] Author, J. Chem. 9 (2018) 676–682.",
+                             "[9] Author, Mater. Sci. 10 (5) (2020) 341.")
+        self.assertEqual([e["n"] for e in rp.split_reference_entries(blocks)], [8, 9])
+        entries = rp.split_reference_entries(_ref_blocks("Smith, J. (2019). Long title.",
+                                                         "(2020) Another title."))
+        self.assertTrue(all(e["n"] is None for e in entries))
+
+    def test_different_entries_sharing_a_long_prefix_are_not_duplicates(self):
+        common = "[1] Alexandra Author, Benjamin Author, Carol Author, "
+        entries = rp.split_reference_entries(_ref_blocks(common+"First.", common+"Second."))
+        self.assertEqual(len(entries), 2)
+
     def test_bracket_entries(self):
         blocks = _ref_blocks("[1] A. Author, Title One, 2020.",
                              "[2] B. Author, Title Two, 2021.")
@@ -114,6 +159,49 @@ class TestSplit(unittest.TestCase):
         self.assertEqual(source, "llm")
         self.assertEqual(refs[0]["title"], "Turbulent Jets")
         self.assertEqual(refs[1]["authors"], ["A. Bejan"])
+
+
+class TestReferenceRecovery(unittest.TestCase):
+    left = "[1] Miller AB. Materials in a cell. Nat Rev (2009)."
+    right = "[4] Zhang CD. Recent advances in batteries (2023)."
+    second = "[2] Brown EF. History of batteries. Chem Lett (1814)."
+    third = "[3] Santos GH. Reactions at the interface. Nature (2015)."
+
+    def test_recover_from_same_page_only_without_overwriting_unrelated_content(self):
+        import fitz
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.pdf"
+            with fitz.open() as doc:
+                doc.new_page().insert_text((45, 50), "\n".join(
+                    [self.left, self.second, self.third, self.right]))
+                doc.save(path)
+            tail = ProcessedBlock("reference", "at the interface. Nature (2015).", src_page=0)
+            left = ProcessedBlock("reference", self.left, src_page=0)
+            right = ProcessedBlock("reference", self.right, src_page=0)
+            blocks, refs = rp.structure_references([left, tail, right], path)
+            self.assertEqual([e["n"] for e in refs], [1, 2, 3, 4])
+            self.assertEqual([b.content for b in blocks],
+                             [self.left, self.second, self.third, self.right])
+            self.assertTrue(all(b.src_page == 0 for b in blocks))
+            self.assertEqual(tail.content, "at the interface. Nature (2015).")
+            for source in (
+                [left, ProcessedBlock("reference", "An unmatched note.", src_page=0), right],
+                [left, ProcessedBlock("equation", "A=B", src_page=0), right],
+                [left, ProcessedBlock("reference", self.right, src_page=1)],
+                [left, right, ProcessedBlock("footnote", self.second, src_page=0)],
+                [left, right, ProcessedBlock("reference", self.second, src_page=1)],
+            ):
+                self.assertEqual(rp.structure_references(source, path)[0], source)
+
+    def test_fail_closed_on_wrong_source_repeated_numbers_bad_font_or_mixed_style(self):
+        rows = [self.left, self.second, self.third, self.right]
+        for bad in (rows[::-1], rows + [self.left],
+                    [self.left, self.second, "(3) " + self.third[4:], self.right],
+                    [self.left, self.second + "\x01", self.third, self.right],
+                    [self.left + "extra", *rows[1:]],
+                    [*rows[:-1], self.right.replace("Zhang", "Miller")]):
+            with self.subTest(rows=bad):
+                self.assertFalse(rp._native_gap("\n".join(bad), self.left, self.right, 1, 4, 1))
 
 
 class TestDoiRegex(unittest.TestCase):

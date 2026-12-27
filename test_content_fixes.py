@@ -10,12 +10,75 @@ import fitz
 from content_processor import (
     ProcessedBlock,
     _assign_figure_numbers,
+    _balance_math_braces,
+    _clean_paragraph,
     _extract_caption,
     _parse_footnote_num,
     _relocate_stray_reference_paragraphs,
     _split_glued_caption,
     process_content,
 )
+from figure_merger import align_captions, recover_chart_legends
+from renderer import _render_body
+
+
+class TestPublicationNoise(unittest.TestCase):
+    def test_metadata_words_in_research_text(self):
+        for paragraph in ("Published studies report higher rates.",
+                          "Accepted models of grain growth predict these effects.",
+                          "Received signals were averaged over 50 scans.",
+                          "The authors declare no conflicts. Reprints and permissions "
+                          "information is available at www.example.org/reprints.",
+                          "Author Information Reprints and permissions information is available "
+                          "at www.example.org/reprints. Please address correspondence to M."):
+            self.assertEqual(_clean_paragraph(paragraph), paragraph)
+
+    def test_separate_publisher_notes_and_appended_licence(self):
+        for line in ("Received: 1 July 2020", "Published online 15 May 2020",
+                     "Accepted manuscript online: October 6, 2019", "Published in",
+                     "Reprints and permissions information is available at www.example.org/reprints."):
+            self.assertIsNone(_clean_paragraph(line))
+        abstract = "We investigate the role of processing conditions in cathode degradation."
+        licence = "© 2025 The Author(s). Released under a Creative Commons licence."
+        self.assertEqual(_clean_paragraph(abstract + "\n\n" + licence), abstract)
+        self.assertIsNone(_clean_paragraph(licence))
+
+
+class TestMathOcr(unittest.TestCase):
+    def test_inline_script_and_significance_marks(self):
+        for src, expected in (
+            (r"$^{id}^{1,2}$", r"$^{id}{}^{1,2}$"),
+            (r"$\*\*p<0.01$", r"$**p<0.01$"),
+            (r"$O^{2-/O_{2}}^{n-}$", r"$O^{2-}/O_{2}^{n-}$"),
+        ):
+            self.assertEqual(_balance_math_braces(src), expected)
+            self.assertEqual(_balance_math_braces(expected), expected)
+        for src in (r"$a^{x}^{y}$", r"$O^{2-/N_{2}}^{n-}$", r"$a\*b$", r"$$\*p<0.01$$"):
+            self.assertEqual(_balance_math_braces(src), src)
+
+    def test_colour_legend_requires_both_ocr_and_layout_evidence(self):
+        tex = r"$$\begin{array}{ll}\bullet x & \hline y\end{array}$$"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf = root / "chart.pdf"
+            with fitz.open() as doc:
+                page = doc.new_page(width=400, height=400)
+                page.draw_line((120, 136), (180, 136), color=(0, 0, 1), width=3)
+                doc.save(pdf)
+            for source, chart_page, top, expected in (
+                (tex, 0, 380, True), (tex, 1, 380, False), (tex, 0, 620, False),
+                (tex.replace(r"\hline", "-"), 0, 380, False),
+                (tex.replace(r"\end", r"\tag{2}\end"), 0, 380, False),
+            ):
+                eq = ProcessedBlock("equation", source, src_page=0, bbox=[50, 300, 950, 375])
+                chart = ProcessedBlock("image", src_page=chart_page, bbox=[50, top, 950, 940])
+                recover_chart_legends([eq, chart], pdf, "mineru")
+                body = _render_body([eq], None, root)
+                if expected:
+                    self.assertIn("![Figure legend](images/legend-1.png)", body)
+                    self.assertFalse(fitz.Pixmap(str(root / "legend-1.png")).is_monochrome)
+                else:
+                    self.assertEqual(body.strip(), source)
 
 
 def _img(name: str, caption: str = "", page: int = 10,
@@ -30,6 +93,194 @@ class TestGluedCaptionSplit(unittest.TestCase):
             "using simulation data for the loop production function.")
     CAP6 = ("The momentum distribution of loops for a slice with constant "
             "alpha during the radiation era.")
+
+    def test_navigation_icons_need_link_or_aligned_pair_not_size(self):
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "actions.pdf"
+            with fitz.open() as doc:
+                page = doc.new_page(width=500, height=500)
+                for x, url in [(30, "https://crossmark.crossref.org/dialog/?doi=10.1000/x"),
+                               (80, "https://example.org/doi/10.1000/data")]:
+                    page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(x, 40, x+20, 60),
+                                      "uri": url})
+                doc.save(pdf)
+            check = dict(type="image", bbox=[60, 80, 100, 120])
+            panel = dict(type="image", bbox=[160, 80, 200, 120])
+            graph = dict(type="image", bbox=[40, 50, 700, 300])
+            captioned = dict(check, image_caption=["Figure 1: Interface."])
+            note = dict(check, image_footnote=["Scale bar: 10 nm"])
+            cite = dict(type="text", text="Cite This: Journal.", bbox=[140, 235, 390, 247])
+            read = dict(type="text", text="Read Online", bbox=[530, 235, 620, 247])
+            icon = dict(type="image", bbox=[97, 227, 131, 251])
+            unrelated = dict(type="image", bbox=[700, 227, 731, 251])
+            expected = [panel, graph, captioned, note, cite, read, unrelated]
+            self.assertEqual(align_captions([check, icon, *expected], pdf, "mineru"), expected)
+            self.assertEqual(align_captions([cite, icon], pdf, "mineru"), [cite, icon])
+            self.assertEqual(align_captions([check], pdf, "unknown"), [check])
+
+    def test_pdf_caption_needs_both_text_and_position(self):
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "captions.pdf"
+            with fitz.open() as doc:
+                page = doc.new_page(width=500, height=500)
+                page.insert_text((25, 170), "FIGURE 5\n" + self.CAP5[:50])
+                page.insert_text((25, 370), "Figure 6. " + self.CAP6[:50])
+                doc.save(pdf)
+            a = dict(type="image", bbox=[50, 50, 850, 300], image_caption=[self.CAP5])
+            b = dict(type="chart", bbox=[50, 450, 850, 700], chart_caption=[
+                "Figure 5. " + self.CAP5, "Figure 6. " + self.CAP6])
+            restored = align_captions([a], pdf, "mineru")[0]
+            self.assertEqual(restored["image_caption"], ["Figure 5: " + self.CAP5])
+            self.assertEqual(a["image_caption"], [self.CAP5])
+            for row in (dict(a, image_caption=[self.CAP6]), dict(a, bbox=[50, 50, 750, 150])):
+                self.assertEqual(align_captions([row], pdf, "mineru"), [row])
+            items = [dict(a, image_caption=[]), b]
+            first, second = align_captions(items, pdf, "mineru")
+            self.assertEqual(first["image_caption"], [b["chart_caption"][0]])
+            self.assertEqual(second["chart_caption"], [b["chart_caption"][1]])
+            self.assertEqual(align_captions(items, pdf, "other"), items)
+
+    def test_nested_caption_and_split_need_pdf_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf = root / "graphics.pdf"
+            with fitz.open() as doc:
+                page = doc.new_page(width=500, height=500)
+                page.insert_text((25, 170), "Figure 5. The first synthesis route.")
+                page.insert_text((25, 370), "Figure 6. The second synthesis route.")
+                page = doc.new_page(width=500, height=500)
+                page.insert_text((280, 160), "Fig. 7 | The complete cell membrane.")
+                doc.save(pdf)
+            ab = dict(type="image", page_idx=0, bbox=[50, 50, 950, 700],
+                      image_caption=["Figure 6. The second synthesis route."])
+            c = dict(type="image", page_idx=1, bbox=[50, 250, 970, 700],
+                     img_path="membrane.jpg", image_caption=[])
+            intro = dict(type="text", text="The processes in Fig. 5 and Fig. 7 are different.", page_idx=0)
+            # 没有正文引用或下方图注对不上，都不允许凭空拆图。
+            self.assertEqual(align_captions([ab, c], pdf, "mineru"), [ab, c])
+            wrong = dict(ab, image_caption=["Figure 6. Comparison of completely unrelated samples."])
+            self.assertEqual(align_captions([intro, wrong], pdf, "mineru"), [intro, wrong])
+            recovered = align_captions([intro, ab, c], pdf, "mineru")
+            blocks = process_content(recovered)
+            images = [b for b in blocks if b.kind == "image"]
+            self.assertEqual([b.img_new_name for b in images], ["fig5.png", "fig6.png", "fig7.jpg"])
+            self.assertIn("complete cell membrane", images[-1].content)
+            _render_body(blocks, None, root)
+            for name in ("fig5.png", "fig6.png"):
+                self.assertTrue((root / name).read_bytes().startswith(b"\x89PNG"))
+
+    def test_reaction_needs_numbered_caption_below(self):
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "reaction.pdf"
+            labels = ["Figure 1. Two reaction mechanisms (1) and (2).",
+                      "Figure 2. Measured concentrations after heating."]
+            with fitz.open() as doc:
+                page = doc.new_page(width=500, height=500)
+                page.insert_text((25, 170), labels[0])
+                page.insert_text((25, 370), labels[1])
+                doc.save(pdf)
+            eq = dict(type="equation", text=r"A \xrightarrow{B} C \tag{1}", bbox=[50, 50, 450, 300])
+            note = dict(type="text", text="(2)", bbox=[462, 220, 490, 250])
+            chart = dict(type="chart", chart_caption=labels, bbox=[50, 450, 450, 700])
+            a, b = align_captions([eq, note, chart], pdf, "mineru")
+            self.assertEqual(a["image_caption"], labels[:1])
+            self.assertTrue(a["_pdf_png"].startswith(b"\x89PNG"))
+            self.assertEqual(b["chart_caption"], labels[1:])
+            wrong = [eq, dict(note, text="(3)"), chart]
+            self.assertEqual(align_captions(wrong, pdf, "mineru"), wrong)
+
+    def test_empty_continuations_do_not_steal_next_page_marker(self):
+        blocks = process_content([
+            dict(type="text", text="An initial paragraph that ends on the first page.", page_idx=0),
+            dict(type="table", page_idx=1, img_path=""),
+            dict(type="table", page_idx=2, img_path=""),
+            dict(type="text", text="A separate paragraph on page four.", page_idx=3),
+        ])
+        self.assertEqual([b.content for b in blocks if b.kind == "page_anchor"], ["4"])
+
+    def test_caption_collection_does_not_bind_distant_plate(self):
+        from qc_paper import _detached_figures
+        blocks = process_content([
+            dict(type="text", text="Figure Captions", text_level=1, page_idx=1),
+            dict(type="text", text="Figure 1. " + self.CAP5, page_idx=1),
+            dict(type="text", text="Figure 2. " + self.CAP6, text_level=1, page_idx=1),
+            dict(type="image", img_path="distant.jpg", page_idx=10),
+        ])
+        body = _render_body(blocks, None, Path("."))
+        self.assertIn("\nFigure 2. ", body)
+        self.assertIn("Figure X1", body)
+        self.assertTrue(_detached_figures(body))
+
+    def test_unpunctuated_and_pipe_captions(self):
+        for label in ("FIGURE 4 | ", "Fig. 4 ", "Figure 4. (a) ", "Fig. 4 (A) "):
+            blocks = process_content([
+                {"type": "text", "text": "A sentence interrupted by the placement of", "page_idx": 0},
+                {"type": "image", "img_path": "a.jpg", "page_idx": 1},
+                {"type": "text", "text": label + self.CAP5, "page_idx": 1},
+            ])
+            img = next(b for b in blocks if b.kind == "image")
+            self.assertEqual(img.img_new_name, "fig4.jpg", label)
+            self.assertIn(self.CAP5, img.content)
+        self.assertTrue(_extract_caption({"image_caption": ["(b)", "Fig. 2 " + self.CAP5]}).startswith("Fig. 2 "))
+        self.assertEqual(_extract_caption({"image_caption": self.CAP5}), self.CAP5)
+
+    def test_body_mentions_and_author_photos_are_not_figures(self):
+        blocks = process_content([
+            {"type": "image", "img_path": "author.jpg", "image_caption": ["Jing Sun"], "page_idx": 0},
+            {"type": "text", "text": "Jing Sun works at the institute and leads the materials lab.", "page_idx": 0},
+            {"type": "text", "text": "Figure 8 shows the sample before and after the reaction.", "page_idx": 1},
+            {"type": "image", "img_path": "real.jpg", "image_caption": ["Figure 1: " + self.CAP5], "page_idx": 1},
+        ])
+        a, b = [b for b in blocks if b.kind == "image"]
+        self.assertEqual(a.content, "Jing Sun")
+        self.assertEqual(b.img_new_name, "fig1.jpg")
+        self.assertTrue(any(b.kind == "paragraph" and "Figure 8 shows" in b.content for b in blocks))
+
+    def test_split_columns_and_media_footnotes(self):
+        title = "Table 1. " + "Detailed synthesis conditions and measurement parameters. " * 5
+        blocks = process_content([
+            {"type": "chart", "page_idx": 0, "img_path": "one.png",
+             "chart_caption": ["recipes proposed by a model."],
+             "chart_footnote": ["Fig. 2 | The targets were prepared using"]},
+            {"type": "table", "page_idx": 0, "table_caption": [title],
+             "table_body": "<table><tr><td>1</td></tr></table>",
+             "table_footnote": ["All potentials are measured against sodium."]},
+        ])
+        img = next(b for b in blocks if b.kind == "image")
+        self.assertEqual(img.content, "Figure 2: The targets were prepared using recipes proposed by a model.")
+        self.assertEqual(next(b.caption for b in blocks if b.kind == "table"), title.strip())
+        self.assertEqual([b.content for b in blocks if b.kind == "media_note"],
+                         ["All potentials are measured against sodium."])
+
+    def test_supplementary_reference_does_not_replace_caption(self):
+        blocks = process_content([
+            {"type": "chart", "page_idx": 4, "img_path": "a.png",
+             "chart_caption": ["Fig. 4 | Sample data."]},
+            {"type": "chart", "page_idx": 4, "img_path": "b.png",
+             "chart_caption": ["D Relationship between current and capacity after five cycles."]},
+            {"type": "text", "page_idx": 4,
+             "text": "See Supplementary Fig. 12. The experiment was repeated over many days in several laboratories."},
+        ])
+        self.assertFalse(any(b.img_new_name == "fig12.png" for b in blocks))
+        self.assertTrue(any("D Relationship" in b.content for b in blocks))
+        self.assertTrue(any("Supplementary Fig. 12." in b.content for b in blocks))
+
+    def test_scheme_is_not_a_panel_or_figure_reference(self):
+        blocks = [_img("scheme", "Scheme 1. Diagram summarizing Fig. 2."),
+                  _img("main", "Fig. 1 | Cross section of the cell.")]
+        _assign_figure_numbers(blocks)
+        self.assertEqual(blocks[0].content, "Scheme 1. Diagram summarizing Fig. 2.")
+        self.assertEqual(blocks[1].content, "Figure 1: Cross section of the cell.")
+
+    def test_caption_survives_without_any_image(self):
+        blocks = process_content([{"type": "text", "text": "Figure 5. " + self.CAP5, "page_idx": 1}])
+        self.assertEqual([b.content for b in blocks if b.kind == "paragraph"],
+                         ["Figure 5. " + self.CAP5])
+
+    def test_multiple_letters_wrap_without_overwriting(self):
+        blocks = [_img(str(i)) for i in range(30)]
+        _assign_figure_numbers(blocks)
+        self.assertEqual(len(set(b.img_new_name for b in blocks)), 30)
 
     def test_split_two_figures(self):
         # blanco2024 实证形态：两图同页，双图注粘连在靠后图块
@@ -175,6 +426,36 @@ class TestFigureMergeGuards(unittest.TestCase):
             survivors = [b for b in blocks if b.kind == "image"]
             self.assertEqual(len(survivors), 1)
             self.assertIn("_merged", survivors[0].img_src)
+
+    def test_cache_images_read_only_on_merge(self):
+        import figure_merger
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf = self._blank_pdf(td)
+            for ext, header in (("png", b"\x89PNG"), ("jpg", b"\xff\xd8")):
+                blocks = self._two_fig_blocks("Figure 5 (a)", "Figure 5: " + "y" * 60)
+                blocks[0].img_new_name = "fig5a." + ext
+                blocks[1].img_new_name = "fig5." + ext
+                n = figure_merger.merge_split_figures(blocks, pdf, None, coord_space="paddleocr")
+                self.assertEqual(n, 1)
+                self.assertFalse(list(root.glob("*_merged*")))
+                body = _render_body(blocks, None, root)
+                self.assertIn(f"(images/fig5.{ext})", body)
+                self.assertTrue((root / f"fig5.{ext}").read_bytes().startswith(header))
+
+    def test_merging_keeps_panel_description_and_credit(self):
+        import figure_merger
+        with tempfile.TemporaryDirectory() as td:
+            pdf = self._blank_pdf(td)
+            panels = [_img("lower", "A. Original shape", 0),
+                      _img("credit", "Reproduced with permission from the authors.", 0),
+                      _img("main", "Fig. 1. Experimental setup.", 0)]
+            _assign_figure_numbers(panels)
+            self.assertEqual(figure_merger.merge_split_figures(panels, pdf, None), 1)
+            self.assertEqual(len(panels), 1)
+            self.assertTrue(panels[0].content.startswith("Figure 1: Experimental setup."))
+            self.assertIn("Original shape", panels[0].content)
+            self.assertEqual(panels[0].content.count("Reproduced with permission"), 1)
 
     def test_sniff_coord_space(self):
         import json
@@ -343,6 +624,22 @@ class TestSectionGapRescue(unittest.TestCase):
 
 
 class TestRefTextListBlocks(unittest.TestCase):
+    def test_plain_acknowledgments_and_biographies_end_the_bibliography(self):
+        from content_processor import _build_ir
+        for end in ("Acknowledgments: Funding: We thank the university.",
+                    "Ming Chen received his B.S. degree in materials science."):
+            with self.subTest(end=end):
+                blocks = _build_ir([
+                    {"type": "text", "text": "References", "text_level": 1},
+                    {"type": "ref_text", "text": "[1] Jones. Research"},
+                    {"type": "text", "text": "funding models in education. Nature (2010)."},
+                    {"type": "text", "text": end},
+                    {"type": "text", "text": "Supplementary Text"},
+                ], "")
+                self.assertEqual([b.kind for b in blocks[-4:]],
+                                 ["reference", "reference", "paragraph", "paragraph"])
+                self.assertEqual(blocks[-2].content, end)
+
     """list + sub_type:ref_text 块映射（forecast 零丢失事故原形）。"""
 
     def test_ref_text_list_items_become_references(self):

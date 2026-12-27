@@ -6,7 +6,9 @@
 数学段跳过 / URI 白名单 / 重复注释去重 / named dest 解析失败放弃。
 """
 
+import difflib
 import os
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -65,6 +67,42 @@ class TestSkeletonize(unittest.TestCase):
     def test_empty_and_ws(self):
         self.assertEqual(_skeletonize("   ")[0], "")
         self.assertEqual(_skeletonize("")[0], "")
+
+
+class TestTextAlignment(unittest.TestCase):
+    def test_equal_segments_match_difflib_including_ties(self):
+        rng = random.Random(42)
+        pairs = [
+            ("", "abc"), ("abc", ""), ("abcXXdef", "defYYabc"),
+            ("xabcabcy", "abcabcabc"), ("X " * 140, "X " * 102),
+            ("αβ 图 1 – abc αβ", "图 1 -- abc αβ"),
+        ]
+        for _ in range(250):
+            pairs.append(tuple("".join(rng.choices("abc 参δ", k=rng.randrange(80)))
+                               for _ in range(2)))
+        for frame, block in pairs:
+            expected = difflib.SequenceMatcher(None, frame, block, autojunk=False)
+            self.assertEqual(le._TextMatcher(frame, block).get_matching_blocks(),
+                             expected.get_matching_blocks(), (frame, block))
+
+    def test_index_preserves_raw_order_and_inclusive_edges(self):
+        with fitz.open() as doc:
+            page = doc.new_page()
+            page.insert_text((110, 180), "second")
+            page.insert_text((71, 50), "first")
+            mapped = le._Page(page)
+            y, x, pos = mapped.centers[0]
+            self.assertEqual(le._span_for_rect(mapped, fitz.Rect(x, y, x, y)),
+                             (pos, pos + 1))
+            rng = random.Random(15)
+            for _ in range(80):
+                rect = fitz.Rect(rng.randrange(60, 140), rng.randrange(20, 60),
+                                 rng.randrange(140, 190), rng.randrange(150, 200))
+                hits = [i for i, bb in enumerate(mapped.char_rects) if bb
+                        and rect.x0 <= (bb[0]+bb[2])/2 <= rect.x1
+                        and rect.y0 <= (bb[1]+bb[3])/2 <= rect.y1]
+                self.assertEqual(le._span_for_rect(mapped, rect),
+                                 (hits[0], hits[-1]+1) if hits else None)
 
 
 class TestAnchorIds(unittest.TestCase):
@@ -976,7 +1014,7 @@ class TestCitationClusters(unittest.TestCase):
 class TestPublisherDests(unittest.TestCase):
     """出版商书签式 named dest（Elsevier bib/fig/tbl/eqn、RSC bm_*）映射。"""
 
-    def _run(self, page0_text, link_specs, blocks):
+    def _run(self, page0_text, link_specs, blocks, *, dest_page=-1):
         """link_specs: [(源文字, dest_name)]；dest_page=-1 → 同号唯一兜底解析。"""
         doc = fitz.open()
         doc.new_page().insert_text((72, 100), page0_text, fontsize=11)
@@ -990,7 +1028,7 @@ class TestPublisherDests(unittest.TestCase):
         for txt, dest in link_specs:
             c0 = pages[0].raw.find(txt)
             self.assertGreaterEqual(c0, 0, f"{txt!r} 不在页文本里")
-            links.append(le._Link(0, c0, c0 + len(txt), txt, dest_name=dest))
+            links.append(le._Link(0, c0, c0 + len(txt), txt, dest_page=dest_page, dest_name=dest))
         orig = le.extract_pdf_links
         le.extract_pdf_links = lambda _pdf: (pages, links)
         try:
@@ -1000,6 +1038,49 @@ class TestPublisherDests(unittest.TestCase):
             doc.close()
         Path(path).unlink()
         return res
+
+    def test_publisher_serials_require_consistent_group_and_correct_target_page(self):
+        text = "Results [1]. Also [2]. See [3]. After [4]. Other [5]."
+        specs = [(f"{i}].", f"XYZBIB{i*5:04d}") for i in range(1, 6)]
+        for labels, expected in [
+            (specs, 4),
+            (specs[:3], 0),
+            (specs[:4] + [("5].", "XYZBIB0099")], 0),
+            (specs[:3] + [("4].", "ABCBIB0020")], 0),
+        ]:
+            blocks = [ProcessedBlock("paragraph", content=text, src_page=0)]
+            blocks += [ProcessedBlock("reference", content=f"[{i}] Author.",
+                                      src_page=int(i == 5)) for i in range(1, 6)]
+            result = self._run(text, labels, blocks, dest_page=0)
+            self.assertEqual(result.injected, expected)
+            self.assertNotIn("#ref-5", blocks[0].content)
+            if expected:
+                self.assertIn("[[1](#ref-1)].", blocks[0].content)
+            else:
+                self.assertEqual(blocks[0].content, text)
+
+    def test_publisher_figure_series_keeps_scheme_separate(self):
+        text = "Fig. 1 Fig. 2 Fig. 3 Fig. 4 Scheme 1"
+        blocks = [ProcessedBlock("paragraph", content=text, src_page=0)]
+        blocks += [ProcessedBlock("image", content=f"Figure {i}: Plot.",
+                                  img_new_name=f"fig{i}.png", src_page=0) for i in range(1, 5)]
+        specs = [(f"Fig. {i}", f"fig{i*5:04d}") for i in range(1, 5)]
+        result = self._run(text, specs + [("Scheme 1", "fig0025")], blocks, dest_page=0)
+        self.assertEqual(result.injected, 4)
+        self.assertIn("[Fig. 3](#fig-3)", blocks[0].content)
+        self.assertTrue(blocks[0].content.endswith(" Scheme 1"))
+
+    def test_publisher_shrunk_digit_must_belong_to_a_citation(self):
+        text = "Figure X1 and [2,3-4] reports."
+        blocks = [ProcessedBlock("paragraph", content=text, src_page=0)]
+        blocks += [ProcessedBlock("reference", content=f"[{i}] Author.", src_page=0)
+                   for i in range(1, 5)]
+        specs = [(str(i), f"bib{i*5:04d}") for i in range(1, 5)]
+        result = self._run(text, specs, blocks, dest_page=0)
+        self.assertEqual(result.injected, 3)
+        self.assertTrue(blocks[0].content.startswith("Figure X1 and [[2](#ref-2)"))
+        self.assertFalse(le._inside_citation("[13]", 2, 3, "3"))
+        self.assertFalse(le._inside_citation("A1 and B2", 1, 2, "1"))
 
     def test_elsevier_bib_fig_tbl_eqn(self):
         text = "See 3 and Fig. 2 and Table 4 and Equation 1 here."
@@ -1023,6 +1104,21 @@ class TestPublisherDests(unittest.TestCase):
         self.assertEqual(res.stats.get("fig"), [1, 0])
         self.assertEqual(res.stats.get("tab"), [1, 0])
         self.assertEqual(res.stats.get("eq"), [1, 0])
+
+    def test_caption_self_link_keeps_label_and_other_links(self):
+        for label, kind, prefix in (("Figure 6", "image", "fig"),
+                                    ("Table 6", "table_image", "tab")):
+            for src in (label, "6"):
+                with self.subTest(label=label, src=src):
+                    text = label + ": Compare Fig. 2."
+                    blocks = [
+                        ProcessedBlock(kind, content=text, src_page=0),
+                        ProcessedBlock("image", content="Figure 2: Data.", src_page=0),
+                    ]
+                    dest = "fig6" if prefix == "fig" else "tbl6"
+                    self._run(text, [(src, dest), ("Fig. 2", "fig2")], blocks)
+                    self.assertEqual(blocks[0].content, label + ": Compare [Fig. 2](#fig-2).")
+                    self.assertEqual(le.block_anchor_id(blocks[0]), prefix + "-6")
 
     def test_prefixed_uppercase_dest(self):
         # ernst 风格 MAC11592BIB59：前缀大写词干同样识别

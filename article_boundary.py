@@ -25,12 +25,16 @@ MIN_ANCHOR_TITLE_LEN = 20
 # 命中即终止尾切——之后的内容全部保留
 _FIXED_SECTIONS = {
     "abstract", "摘要", "acknowledgments", "acknowledgements",
-    "acknowledgement", "acknowledgement", "funding", "author contributions",
+    "acknowledgement", "acknowledgment", "funding", "author contributions",
     "competing interests", "conflict of interest", "conflicts of interest",
     "data availability", "code availability", "materials availability",
     "supplementary materials", "supplementary material", "supplemental information",
     "supporting information", "additional information", "author information",
     "appendix", "appendices", "glossary", "one sentence summary",
+    "methods", "materials and methods", "experimental", "experimental section",
+    "conclusions", "notes", "associated content", "associated data",
+    "author biographies", "author's short biography", "publisher's note",
+    "table captions", "figure captions", "figure legends", "supplementary information",
 }
 _REF_HEADINGS = {
     "references", "references and notes", "bibliography", "works cited",
@@ -50,8 +54,61 @@ def _title_match(block_text: str, norm_title: str) -> bool:
         return True
     # 等价容错：标点替换为空格并压空白后相等（OCR 常把标题里的连字符/引号
     # 识别变形，如 "sodium-ion" → "sodium ion"）
-    strip = lambda s: re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", s)).strip()  # noqa: E731
-    return strip(bt) == strip(norm_title)
+    # 化学式 Y$_{3}$ Al$_{5}$ O$_{12}$ 与 $Y_{3}Al_{5}O_{12}$ 的分词不同。
+    # 忽略标点/空白时只认整行相等，避免匹配正文中提及标题的句子。
+    key = re.sub(r"[\W_]", "", norm_title)
+    return bool(key) and re.sub(r"[\W_]", "", bt) == key
+
+
+def trim_next_article_column(blocks: list[dict], noise: list[dict], title: str, doi: str) -> list[dict]:
+    """期刊共页且 OCR 交错读栏。仅在两个不同页脚 DOI 和栏目结构同时支持时去掉右栏。"""
+    if not blocks or not doi or len(_norm(title)) < MIN_ANCHOR_TITLE_LEN:
+        return blocks
+    footers = [(b.get("page_idx", 0), match[1].casefold())
+               for b in noise if b["type"] == "footer"
+               and (match := re.fullmatch(r"\s*doi\s*:\s*(10\.\d{4,9}/\S+)\s*",
+                                          b.get("text") or "", re.I))]
+    if len(footers) < 2:
+        return blocks
+    last = max(b.get("page_idx", 0) for b in blocks)
+    own = doi.casefold().strip()
+    others = {value for page, value in footers if page == last}
+    if (len(others) != 1 or own in others
+            or not any(page < last and value == own for page, value in footers)
+            or not any(b.get("page_idx", 0) < last and b.get("text_level")
+                       and _title_match(b.get("text"), _norm(title)) for b in blocks)):
+        return blocks
+
+    # 最后一页的栏界只从真实边框推断，无需知道引擎的坐标单位。
+    page = [b for b in blocks if b.get("page_idx", 0) == last]
+    for b in page:
+        box = b.get("bbox")
+        if (not isinstance(box, (tuple, list)) or len(box) != 4
+                or not all(isinstance(v, (int, float)) for v in box)
+                or not (box[0] < box[2] and box[1] < box[3])):
+            return blocks
+    refs = [b for b in page if b["type"] == "ref_text"]
+    if len(refs) < 3:
+        return blocks
+    edge = max(b["bbox"][2] for b in refs)
+    headers = [b for b in page if b.get("text_level") and b["bbox"][0] > edge]
+    if len(headers) != 1:
+        return blocks
+    heading = headers[0]
+    label = _norm(heading.get("text"))
+    if (len(label) < MIN_ANCHOR_TITLE_LEN or label in _FIXED_SECTIONS
+            or label.startswith("appendix ") or _title_match(label, _norm(title))):
+        return blocks
+    mid = (edge + heading["bbox"][0]) / 2
+    if any(b["bbox"][0] < mid < b["bbox"][2] for b in page):
+        return blocks
+    right = sorted((b for b in page if b["bbox"][0] >= mid), key=lambda b: b["bbox"][1])
+    if (len(right) < 3 or right[0] is not heading
+            or not re.match(r"^By\s+[A-Z]", right[1].get("text") or "")
+            or not all(b["type"] in ("text", "page_footnote") for b in right)):
+        return blocks
+    logger.info("  文章边界: 末页右栏另有 DOI、标题及署名，跳过 %d 块（%s）", len(right), label[:48])
+    return [b for b in blocks if b.get("page_idx", 0) != last or b["bbox"][0] < mid]
 
 
 def trim_pre_title_content(blocks: list, title: str) -> list:
@@ -70,6 +127,8 @@ def trim_pre_title_content(blocks: list, title: str) -> list:
 
     anchor = None
     pre_prose = 0
+    pre_refs = 0
+    ref_chars = 0
     for i, b in enumerate(blocks):
         if b.kind == "page_anchor":
             continue
@@ -78,11 +137,17 @@ def trim_pre_title_content(blocks: list, title: str) -> list:
             break
         if b.kind == "paragraph" and b.content:
             pre_prose += len(b.content)
+        if b.kind == "reference":
+            pre_refs += 1
+            ref_chars += len(b.content or "")
 
     if anchor is None:
         return blocks
     # 锚点就是第一个内容块（或前面只有零星噪声）→ 正常论文，不动刀
     content_before = [b for b in blocks[:anchor] if b.kind != "page_anchor"]
+    # 杂志截页经常只有上篇的文献表、没有散文。仅在真正的标题块前采信该信号。
+    if blocks[anchor].kind == "heading" and pre_refs >= 2:
+        pre_prose += ref_chars
     if not content_before or pre_prose < LEAD_TRIM_MIN_PRE_CHARS:
         return blocks
 
@@ -110,14 +175,27 @@ def trim_post_references_tail(blocks: list) -> list:
             break
     if ref_start is None:
         return blocks
+    # 缺少可靠标题锚点时，开篇的 References 可能属于上一篇，不可据此删掉主体。
+    if not any(b.kind in ("heading", "paragraph") for b in blocks[:ref_start]):
+        return blocks
 
     cut = None
     for i in range(ref_start + 1, len(blocks)):
         b = blocks[i]
         if b.kind == "heading":
             h = _norm(b.content)
-            if h in _FIXED_SECTIONS:
+            if h in _FIXED_SECTIONS or h in _REF_HEADINGS or h.startswith("appendix "):
                 return blocks  # 合法后置固定段 → 放弃尾切
+            # 分页后常有期刊页眉（Review article / J. He et al.）被识别成标题，
+            # 紧接着仍是该文的参考文献，不能把后一页起的全部条目切掉。
+            following = next((x for x in blocks[i+1:] if x.kind != "page_anchor"), None)
+            if following is not None and following.kind == "reference":
+                return blocks
+            # 中文期刊常把同篇英文标题/摘要放在文献表之后。
+            if _norm(blocks[ref_start].content) == "参考文献" and any(
+                    x.kind == "heading" and _norm(x.content) == "abstract"
+                    for x in blocks[i+1:i+5]):
+                return blocks
             # References 后的非固定段标题 = 下一篇文章的开始
             cut = i
             break

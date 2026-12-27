@@ -12,12 +12,20 @@ import json
 import os
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cover_detect import detect_cover_pages, legacy_detect_cover_pages
 from structure_llm import arbitrate, page_digest
 
 # 真实样本目录经 ZOTERO_PARSED_DIR 指定（开发机路径不入库；不设或不存在时自动 skip）
 _PARSED = Path(os.environ.get("ZOTERO_PARSED_DIR", "zotero_parsed_not_found"))
+
+
+def setUpModule():
+    # 开发机即使配置了辅助模型，这组规则测试也不能触发实际请求。
+    setting = patch("config.STRUCTURE_LLM", False)
+    setting.start()
+    unittest.addModuleCleanup(setting.stop)
 
 
 def _text_block(text: str) -> dict:
@@ -131,7 +139,7 @@ class TestCoverDetectRealSamples(unittest.TestCase):
 
     def _load(self, key: str) -> list[dict]:
         cl = list((_PARSED / key).glob("*_content_list.json"))
-        return json.load(open(cl[0], encoding="utf-8"))
+        return json.loads(cl[0].read_text(encoding="utf-8"))
 
     def test_real_cover_26nnzjhx_removed(self):
         """TU/e 仓库真封面（7/7 标记）→ 切除"""

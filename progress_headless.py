@@ -50,7 +50,8 @@ class HeadlessProgress:
         self.pending_finish_fields: dict | None = None
 
     def _advance(self, value: float) -> int:
-        self._percent = max(self._percent, int(round(value)))
+        # stage 4 之后仍可能触发重试，100% 只随最终的 done 事件发出。
+        self._percent = max(self._percent, min(99, int(round(value))))
         return self._percent
 
     def start(self):

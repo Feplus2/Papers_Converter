@@ -12,6 +12,37 @@ Chem. Soc. Rev., 2024, 53, 4230–4327
 Published on 13 March 2024. Downloaded by Shanghai Jiaotong University on 12/17/2025 10:11:26 AM."""
 
 
+class TestFrontMatter(unittest.TestCase):
+    def test_publication_markers(self):
+        for sample, journal in [
+            ("Nature | Vol 624 | 7 December 2023", "Nature"),
+            ("Nature Communications | (2022)13:5454", "Nature Communications"),
+            ("Nature Synthesis | Volume 2 | June 2023 | 483–492", "Nature Synthesis"),
+            ("应用化学\nCHINESE JOURNAL OF APPLIED CHEMISTRY", "应用化学"),
+            ("Published in\nScience", "Science"),
+            ("Adv. Mater. 2005, 17, No. 7", "Adv. Mater."),
+            ("Learn More On Our Website", None),
+            ("Published in 2022", None),
+        ]:
+            with self.subTest(sample=sample):
+                self.assertEqual(md._journal_from_front([dict(type="footer", text=sample)]), journal)
+        self.assertEqual(md._journal_from_front([
+            dict(type="text", text="Published in"), dict(type="text", text="Science")
+        ]), "Science")
+
+    def test_repeated_title_on_download_cover(self):
+        title = "Review of electrochemistry in batteries"
+        abstract = "We report the research on battery electrodes and their cycling mechanisms. " * 3
+        blocks = [
+            dict(type="text", text=title, text_level=1, page_idx=0),
+            dict(type="text", text="You may also like", text_level=2, page_idx=0),
+            dict(type="text", text="Other papers. " * 50, page_idx=0),
+            dict(type="text", text=title, text_level=1, page_idx=1),
+            dict(type="text", text=abstract, page_idx=1),
+        ]
+        self.assertEqual(md._fallback_abstract(blocks), abstract.strip())
+
+
 class TestWatermarkFilter(unittest.TestCase):
     def test_rsc_published_downloaded_line(self):
         out = md._strip_download_watermark(

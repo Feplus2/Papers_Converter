@@ -30,7 +30,9 @@ import difflib
 import logging
 import re
 import unicodedata
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 logger = logging.getLogger(__name__)
 
@@ -49,16 +51,16 @@ _SEC_TEXT_RE = re.compile(
 
 # 块内容里的编号解析（锚点 id 用）
 _REF_NUM_RE = re.compile(
-    r"^\s*\[(\d{1,4})\]|^\s*(\d{1,4})[.\)]\s|^\s*(\d{1,4})\s+(?=[A-Z])")
-  # 第三形态：裸编号 + 空格 + 大写（RSC 式 "1 J. Y. Hwang, ..."，wang2024 实测）
+    r"^\s*(?:\[(\d{1,4})\]\.?|\((\d{1,4})\)(?=\s)|"
+    r"(\d{1,4})[.)](?=\s)|(\d{1,4})(?=\s+[^\W\d_]))")
 
 
 def ref_entry_num(content: str) -> str | None:
-    """参考文献条目首部编号（[N]/N./N)/裸 N 四形态归一取值）。"""
+    """条目首部编号（[N] / [N]. / (N) / N. / N) / 裸 N）与 references.json 同源。"""
     m = _REF_NUM_RE.match(content or "")
     if not m:
         return None
-    return m.group(1) or m.group(2) or m.group(3)
+    return str(int(m[m.lastindex]))
 _FIG_NUM_RE = re.compile(r"^\s*Figure\s+(\d+(?:\.\d+)*)", re.I)
 _TAB_NUM_RE = re.compile(r"^\s*Table\s+(\d+(?:\.\d+)*)", re.I)
 _HEAD_NUM_RE = re.compile(r"^\s*([IVXLC]+|\d+(?:\.\d+)*)[.\):]?\s")
@@ -107,6 +109,10 @@ def block_anchor_id(block) -> str | None:
     无编号条目无法校验编号一致性，按"宁缺毋滥"不生成锚点）；
     image/table_image/table → fig-N / tab-N（N 取图注/表注编号，无编号 → None）。
     """
+    if block.kind == "paragraph":
+        # XML 媒体缺失时目标仍是出版方给出的图注/表注。
+        aid = getattr(block, "xml_anchor", None)
+        return aid if aid and re.fullmatch(r"(?:fig|tab)-\d+(?:\.\d+)*", aid) else None
     if block.kind == "heading":
         s = _slug(block.content or "")
         return f"sec-{s}" if s else None
@@ -142,6 +148,11 @@ def block_anchor_id(block) -> str | None:
 # 大小写/合字/弯引号差异被抹平，使引擎文本与 PDF rawdict 字符流可对齐。
 # ============================================================
 
+@lru_cache(maxsize=4096)
+def _fold_char(ch: str) -> str:
+    return unicodedata.normalize("NFKC", ch.translate(_CHAR_FOLD)).casefold()
+
+
 def _skeletonize(text: str) -> tuple[str, list[int]]:
     """返回 (骨架串, 骨架下标→原文下标 映射)。"""
     sk: list[str] = []
@@ -152,8 +163,7 @@ def _skeletonize(text: str) -> tuple[str, list[int]]:
     # 误记为后者会让 r2s 把该字符映射到空格拉槽，区间起点偏一，cosmic 实测）
     for i, ch in enumerate(text):
         # NFKC 不抹平弯引号/连接号，显式归一（引擎与 PDF 字符流常因此错位）
-        ch = ch.translate(_CHAR_FOLD)
-        for c in unicodedata.normalize("NFKC", ch).casefold():
+        for c in _fold_char(ch):
             if c.isspace():
                 if not pending:
                     pend_from = i
@@ -172,17 +182,18 @@ def _skeletonize(text: str) -> tuple[str, list[int]]:
 class _Page:
     """单页 rawdict 字符流：raw 原文、字符 bbox、骨架、双向映射、行区间。"""
 
-    __slots__ = ("raw", "char_rects", "raw2char", "skel", "s2r", "r2s", "lines")
+    __slots__ = ("raw", "char_rects", "centers", "skel", "s2r", "r2s", "lines")
 
     def __init__(self, fitz_page):
         import fitz
 
         raw_parts: list[str] = []
-        self.char_rects: list = []          # 字符序（不含插入的换行）
-        char_raw_pos: list[int] = []        # 字符序 → raw 下标
+        self.char_rects: list = []  # 按 raw 下标取 bbox；插入的换行占一个 None
+        self.centers: list[tuple[float, float, int]] = []
         raw_lines: list[tuple[int, int, object]] = []  # raw 下标区间 + 行矩形
         pos = 0
-        for b in fitz_page.get_text("rawdict")["blocks"]:
+        flags = fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES
+        for b in fitz_page.get_text("rawdict", flags=flags)["blocks"]:
             for ln in b.get("lines", []):
                 chars = [c for s in ln["spans"] for c in s["chars"]]
                 if not chars:
@@ -190,19 +201,19 @@ class _Page:
                 line_start = pos
                 for c in chars:
                     raw_parts.append(c["c"])
-                    self.char_rects.append(fitz.Rect(c["bbox"]))
-                    char_raw_pos.append(pos)
+                    x0, y0, x1, y1 = c["bbox"]
+                    self.char_rects.append(c["bbox"])
+                    self.centers.append(((y0 + y1) / 2, (x0 + x1) / 2, pos))
                     pos += 1
                 raw_lines.append((line_start, pos, fitz.Rect(ln["bbox"])))
                 raw_parts.append("\n")
+                self.char_rects.append(None)
                 pos += 1
             raw_parts.append("\n")
+            self.char_rects.append(None)
             pos += 1
         self.raw = "".join(raw_parts)
-        # raw 下标 → 字符序（插入的 "\n" → -1）
-        self.raw2char = [-1] * len(self.raw)
-        for ci, rp in enumerate(char_raw_pos):
-            self.raw2char[rp] = ci
+        self.centers.sort()
         self.skel, self.s2r = _skeletonize(self.raw)
         # raw 下标 → 骨架下标（被骨架化折叠/丢弃的字符 → None）
         self.r2s: list[int | None] = [None] * len(self.raw)
@@ -217,11 +228,6 @@ class _Page:
             if s0 is None or s1 is None or s1 <= s0:
                 continue
             self.lines.append((s0, s1 + 1, rect))
-
-def _rect_contains(rect, xy) -> bool:
-    x, y = xy
-    return rect.x0 <= x <= rect.x1 and rect.y0 <= y <= rect.y1
-
 
 def _raw_to_skel(page: _Page, raw_idx: int, forward: bool) -> int | None:
     """raw 下标 → 骨架下标；被折叠字符就近取（forward=True 向后找）。"""
@@ -302,20 +308,11 @@ _CLUSTER_Y_TOL_PT = 2.5
 
 # span_for_rect：链接矩形 → raw 字符区间 [c0, c1)（字符中心点落入矩形）
 def _span_for_rect(page: _Page, rect) -> tuple[int, int] | None:
-    hit = [i for i, r in enumerate(page.char_rects)
-           if _rect_contains(rect, ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2))]
-    if not hit:
-        return None
-    first, last = hit[0], hit[-1]
-    c0 = c1 = None
-    for ri, ci in enumerate(page.raw2char):
-        if ci == first and c0 is None:
-            c0 = ri
-        if ci == last:
-            c1 = ri + 1
-    if c0 is None or c1 is None or c1 <= c0:
-        return None
-    return c0, c1
+    # 按中心点 y 二分，再检查 x，四边均闭。返回原文序而非坐标序（双栏/跨行）。
+    lo = bisect_left(page.centers, (rect.y0,))
+    hi = bisect_right(page.centers, (rect.y1, float("inf")))
+    hit = [pos for _, x, pos in page.centers[lo:hi] if rect.x0 <= x <= rect.x1]
+    return (min(hit), max(hit) + 1) if hit else None
 
 
 @dataclass
@@ -331,6 +328,7 @@ class _Link:
     dest_name: str = ""     # nameddest（cite.* / figure.N / section* / ...）
     cluster: int = -1       # 引文簇组号（≥0 时为簇部分矩形，须整组同块注入）
     fn_target: int = -1     # 脚注链接的目标 footnote 块下标（label 延迟落块用）
+    printed_number: str = ""  # 出版商书签按 5 递增时，经同组及实际目标页验证的印刷号
 
 
 @dataclass
@@ -343,13 +341,11 @@ class LinkResult:
 
 def _link_rect(page: _Page, lk: _Link):
     """链接源区间的字符 bbox 并集（x0, y0, x1, y1；仅用于簇邻近判定）。"""
-    rects = [page.char_rects[page.raw2char[i]]
-             for i in range(lk.c0, lk.c1)
-             if 0 <= i < len(page.raw2char) and page.raw2char[i] >= 0]
+    rects = [r for r in page.char_rects[lk.c0:lk.c1] if r is not None]
     if not rects:
         return None
-    return (min(r.x0 for r in rects), min(r.y0 for r in rects),
-            max(r.x1 for r in rects), max(r.y1 for r in rects))
+    return (min(r[0] for r in rects), min(r[1] for r in rects),
+            max(r[2] for r in rects), max(r[3] for r in rects))
 
 
 def _merge_citation_clusters(links: list, pages: list) -> list:
@@ -666,20 +662,20 @@ def extract_pdf_links(pdf_path) -> tuple[list, list] | None:
         logger.warning(f"  链接提取：PDF 打开失败（{e}）")
         return None
     try:
-        try:
-            names = doc.resolve_names() or {}
-        except Exception:
-            names = {}
+        names = None
         pages: list[_Page | None] = [None] * doc.page_count
         links: list[_Link] = []
         seen = set()
+        total_ann = 0
         for pno in range(doc.page_count):
             fitz_page = doc[pno]
-            if not fitz_page.get_links():
+            annotations = fitz_page.get_links()
+            total_ann += len(annotations)
+            if not annotations:
                 continue
             page = _Page(fitz_page)
             pages[pno] = page
-            for lk in fitz_page.get_links():
+            for lk in annotations:
                 kind = lk.get("kind")
                 uri = dest_name = ""
                 dest_page, dest_x, dest_y = -1, 0.0, 0.0
@@ -706,6 +702,11 @@ def extract_pdf_links(pdf_path) -> tuple[list, list] | None:
                             dest_y = doc[dest_page].rect.height - dest_y
                     if kind == fitz.LINK_NAMED and dest_name \
                             and (dest_page < 0 or to is None):
+                        if names is None:
+                            try:
+                                names = doc.resolve_names() or {}
+                            except Exception:
+                                names = {}
                         # 页码或坐标缺失 → resolve_names() 补（书签式 dest 的
                         # '/FitR x0 y0 x1 y1' 串也解析出目标点）；页码仍缺则放弃
                         nm = names.get(dest_name)
@@ -753,7 +754,6 @@ def extract_pdf_links(pdf_path) -> tuple[list, list] | None:
                                    dest_page, dest_x, dest_y, dest_name))
         if not links:
             # 可分辨的零产出原因：页面无任何链接注释 vs 有注释但全部不可用
-            total_ann = sum(len(doc[p].get_links()) for p in range(doc.page_count))
             if total_ann:
                 logger.info(f"  链接提取: PDF 共 {total_ann} 条链接注释，"
                             "无可用条目（全为不支持类型/解析失败）")
@@ -810,6 +810,42 @@ class _BlockMap:
         self.b2o = b2o                    # 块骨架下标 → 块原文下标
 
 
+class _TextMatcher(difflib.SequenceMatcher):
+    """字符串专用等值段搜索，保持 SequenceMatcher 无 junk 时的切分和并列次序。
+
+    一两页原文与一个短块对齐，逐字符枚举全页同字位置代价极大。按块起点 j
+    枚举，用 str.find 在原文区间搜索至少与当前最佳等长的前缀。若首个命中
+    只能匹配 k 个字符，更晚的命中只有达到 k+1 才可能胜出。
+    """
+
+    def __init__(self, frame: str, block: str):
+        super().__init__(None, frame, block, autojunk=False)
+
+    def find_longest_match(self, alo=0, ahi=None, blo=0, bhi=None):
+        a, b = self.a, self.b
+        if ahi is None:
+            ahi = len(a)
+        if bhi is None:
+            bhi = len(b)
+        best_i, best_j, size = alo, blo, 0
+        for j in range(blo, bhi):
+            k = max(size, 1)
+            if j + k > bhi:
+                break
+            i = a.find(b[j:j+k], alo, ahi)
+            while i >= 0:
+                while i+k < ahi and j+k < bhi and a[i+k] == b[j+k]:
+                    k += 1
+                # 并列先取原文最小 i，再取块内最小 j（按 j 升序遍历）。
+                if k > size or i < best_i:
+                    best_i, best_j, size = i, j, k
+                k += 1
+                if j+k > bhi or i+k > ahi:
+                    break
+                i = a.find(b[j:j+k], i+1, ahi)
+        return difflib.Match(best_i, best_j, size)
+
+
 class _Aligner:
     """页骨架与最终块的对齐器（按需构建，块级缓存）。"""
 
@@ -818,6 +854,21 @@ class _Aligner:
         self.blocks = blocks
         self._frames: dict[int, tuple[str, int | None]] = {}
         self._maps: dict[int, _BlockMap | None] = {}
+        self._texts: dict[int, tuple[str, list[int]]] = {}
+        # 跨页段落最多匹配本页和下一页，索引保持论文原有块序。
+        self.by_page: dict[int, list[int]] = {}
+        for idx, block in enumerate(blocks):
+            page = getattr(block, "src_page", None)
+            if page is not None and block.kind in _TARGETABLE_KINDS:
+                self.by_page.setdefault(page, []).append(idx)
+                self.by_page.setdefault(page + 1, []).append(idx)
+
+    def text_map(self, idx: int) -> tuple[str, list[int]]:
+        if idx not in self._texts:
+            b = self.blocks[idx]
+            text = b.caption if b.kind == "table" else b.content
+            self._texts[idx] = _skeletonize(text or "")
+        return self._texts[idx]
 
     def _frame(self, p0: int) -> tuple[str, int | None]:
         """页 p0（拼接 p0+1，覆盖跨页合并段）的骨架坐标系。"""
@@ -847,18 +898,14 @@ class _Aligner:
         p0 = getattr(b, "src_page", None)
         if p0 is None or not (0 <= p0 < len(self.pages)) or self.pages[p0] is None:
             return None
-        text = b.caption if b.kind == "table" else (b.content or "")
-        if not text or not text.strip():
-            return None
-        bskel, b2o = _skeletonize(text)
+        bskel, b2o = self.text_map(idx)
         if not bskel:
             return None
         frame, off1 = self._frame(p0)
         if not frame:
             return None
-        sm = difflib.SequenceMatcher(None, frame, bskel, autojunk=False)
-        segs = [(i1, j1, i2 - i1) for tag, i1, i2, j1, _j2 in sm.get_opcodes()
-                if tag == "equal" and i2 > i1]
+        sm = _TextMatcher(frame, bskel)
+        segs = [(i, j, n) for i, j, n in sm.get_matching_blocks() if n]
         if not segs:
             return None
         return _BlockMap(idx, p0, frame, off1, segs, bskel, b2o)
@@ -907,12 +954,7 @@ class _Aligner:
                             else min(abs(x - ln[2].x0), abs(x - ln[2].x1))))
         for s0, s1, _rect in ranked[:3]:
             best_idx, best_ov = None, 0
-            for idx, b in enumerate(self.blocks):
-                if b.kind not in _TARGETABLE_KINDS:
-                    continue
-                sp = getattr(b, "src_page", None)
-                if sp not in (page_no, page_no - 1):
-                    continue
+            for idx in self.by_page.get(page_no, ()):
                 bm = self.block_map(idx)
                 if bm is None:
                     continue
@@ -935,6 +977,59 @@ class _Aligner:
 # ============================================================
 # 注入主流程
 # ============================================================
+
+def _verify_publisher_series(links, pages, blocks, ref_index, fig_index):
+    """部分 Elsevier PDF 的 BIB0005、BIB0010 指向第 1、2 条文献，图号也可能如此。
+
+    同一文档、同一词干的所有可辨编号需符合该规则，至少四个不同印刷号有
+    唯一且同目标页的块。只采纳逐条核对成功者，不外推未见的链接或编号。
+    """
+    groups = {}
+    for link in links:
+        match = _PUB_DEST_RE.search(link.dest_name or "")
+        if not match or link.uri:
+            continue
+        cat = _PUB_DEST_CAT[match[1].lower()]
+        if cat == "ref":
+            visible = re.match(r"^[\s\[(,;–—-]*(\d{1,4})(?!\d|\.\d)", link.text)
+        elif cat == "fig":
+            visible = re.match(r"^Fig(?:s|ure|ures)?\.?\s*(\d{1,4})(?!\d|\.\d)", link.text, re.I)
+        else:
+            continue
+        if visible:
+            prefix = link.dest_name[:match.end(1)]
+            groups.setdefault((cat, prefix), []).append((link, visible[1], match[2]))
+    for (cat, _), group in groups.items():
+        if len(group) < 4 or any(int(dest) != 5 * int(num) for _, num, dest in group):
+            continue
+        index = ref_index if cat == "ref" else fig_index
+        verified = [(link, num) for link, num, _ in group
+                    if link.dest_page >= 0 and len(index.get(num, ())) == 1
+                    and blocks[index[num][0]].src_page == link.dest_page]
+        if len({num for _, num in verified}) < 4:
+            continue
+        for link, num in verified:
+            if cat == "ref":
+                # 矩形常带右括号和标点，甚至覆盖下一编号首位。只链接可见数字。
+                raw = pages[link.page].raw[link.c0:link.c1]
+                number = _NUM_TEXT_RE.search(raw)
+                if not number or number[1] != num:
+                    continue
+                link.c0 += number.start()
+                link.c1 = link.c0 + len(num)
+                link.text = num
+            link.printed_number = num
+
+
+def _inside_citation(text: str, start: int, end: int, number: str) -> bool:
+    """收缩过的书签源矩形只剩数字。它必须是完整方括号引文中的独立编号。"""
+    if (text[start:end] != number or text[max(0, start-1):start].isdigit()
+            or text[end:end+1].isdigit()):
+        return False
+    left = text.rfind("[", max(0, start - _MAX_LINK_TEXT), start)
+    right = text.find("]", end, end + _MAX_LINK_TEXT)
+    return left >= 0 and right >= end and bool(_CLUSTER_FULL_RE.fullmatch(text[left:right+1]))
+
 
 def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
     """提取 source_pdf 的原生链接并注入 blocks（就地修改 content）。
@@ -973,6 +1068,8 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
                 head_index.setdefault(m.group(1).upper(), []).append(idx)
         else:
             idx_map.setdefault(num, []).append(idx)
+
+    _verify_publisher_series(links, pages, blocks, ref_index, fig_index)
 
     # 每个块待注入区间（块下标 → [(o0, o1, target, cat)]）
     injections: dict[int, list[tuple[int, int, str, str]]] = {}
@@ -1118,13 +1215,12 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
                 return "#" + block_anchor_id(blocks[cands[0]]), "sec"
             return None, "sec"
         if dest:
-            # 出版商书签式 dest（Elsevier/RSC 等）：词干定类别、尾部编号即
-            # 印刷编号（与 hyperref 计数器不同，可与源文字编号交叉校验）
+            # 出版商书签一般直接使用印刷编号。例外仅采用已经过同组核对的编号。
             m = _PUB_DEST_RE.search(dest)
             if not m:
                 return None, "other"  # 未识别的 named dest 类型，不猜
             cat = _PUB_DEST_CAT[m.group(1).lower()]
-            num = m.group(2)
+            num = lk.printed_number or m.group(2)
             tm = _NUM_TEXT_RE.search(text)
             if tm is None or tm.group(1) != num:
                 return None, cat  # 源文字编号与 dest 编号对不上 → 放弃
@@ -1217,10 +1313,14 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
         # 源区间 → 所属块 + 块内偏移（字符级对齐 + 区间守卫 + 数学段跳过）
         placed: tuple[int, int, int] | None = None
         math_hit: tuple[int, int, int] | None = None  # 位置已明但落在数学段内
-        for idx, b in enumerate(blocks):
+        want_sk = _skeletonize(pages[lk.page].raw[lk.c0:lk.c1])[0]
+        for idx in aligner.by_page.get(lk.page, ()):
+            b = blocks[idx]
             if b.kind not in _INJECTABLE_KINDS:
                 continue
-            if getattr(b, "src_page", None) not in (lk.page, lk.page - 1):
+            # 文字相等是下方严格和宽松匹配的共同必要条件。先用字符串
+            # 搜索淘汰不含该文字的块，避免为整页无关段落做字符对齐。
+            if want_sk not in aligner.text_map(idx)[0]:
                 continue
             bm = aligner.block_map(idx)
             if bm is None:
@@ -1232,8 +1332,7 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
                 loose = aligner.map_span(bm, lk, strict=False)
                 if loose is not None:
                     o0, o1 = loose
-                    if _skeletonize(b.content[o0:o1])[0] == _skeletonize(
-                            pages[lk.page].raw[lk.c0:lk.c1])[0]:
+                    if _skeletonize(b.content[o0:o1])[0] == want_sk:
                         spans = math_spans.get(idx)
                         if spans is None:
                             spans = [(m.start(), m.end())
@@ -1246,8 +1345,6 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
             o0, o1 = offsets
             # 区间守卫：块内子串骨架须与链接源文字一致（防错位注入）
             sub_sk = _skeletonize(b.content[o0:o1])[0]
-            want_sk = _skeletonize(
-                pages[lk.page].raw[lk.c0:lk.c1])[0]
             if sub_sk != want_sk:
                 continue
             # 数学段内不注入（脚注标记的 $^{N}$ 归一形态在解析后特判）
@@ -1343,7 +1440,7 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
             # 唯一出现位置落位；多义（同页多处 [N]）维持放弃
             num = target.split("-", 1)[1]
             placed = _place_unique_citation(lk, num, blocks, math_spans)
-            if placed is None and lk.cluster < 0:
+            if placed is None and lk.cluster < 0 and not lk.printed_number:
                 if math_hit is not None:
                     # 上标引文被吞进数学段（guo2017 实测：$^{19, 20}$ 整段、
                     # $SIBs^{19, 20}$ 尾吞形态）。挂入段级待决，主循环后同段
@@ -1382,6 +1479,20 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
         if ref_math_deferred:
             # 引文落入数学段待决：计数随主循环后的段级整组提交判定
             continue
+        if placed is not None and cat == "ref" and lk.printed_number:
+            # 仅有对齐的裸数字仍可能错误命中图像占位符 Figure X1 或其他数字。
+            bidx, start, end = placed
+            if not _inside_citation(blocks[bidx].content, start, end, lk.printed_number):
+                placed = None
+        if placed is not None and cat in ("fig", "tab"):
+            # 部分 PDF 的图号本身也链接回该图。给图号套上 Markdown 后，
+            # renderer 无法再从图注首部识别编号，所有正文回链都会失去目标。
+            bidx, start, _ = placed
+            block = blocks[bidx]
+            if block.kind in ("image", "table_image"):
+                label = (_FIG_NUM_RE if cat == "fig" else _TAB_NUM_RE).match(block.content or "")
+                if label and start < label.end() and target == f"#{cat}-{label[1]}":
+                    placed = None
         if lk.cluster >= 0:
             # 簇部分矩形：暂缓提交，主循环后整组判定（全解析成功且落同一块）
             cluster_pending.setdefault(lk.cluster, []).append((placed, target, cat))

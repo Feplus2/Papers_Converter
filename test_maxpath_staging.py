@@ -17,20 +17,22 @@ from pathlib import Path
 
 from pipeline import _staging_paths
 
-# 用户环境的真实 base 深度（SageRead appdata 下的 papers-converter）
-DEEP_BASE = Path("C:/Users/20995/AppData/Roaming/com.bettersageread.dev/papers-converter")
-
-
 class TestStagingPaths(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        # 模拟 SageRead appdata 基目录深度，不向真实应用目录写测试文件。
+        self.base = self.root / ("d" * max(1, 69 - len(str(self.root))))
+
     def _mkpdf(self, stem: str) -> Path:
-        d = Path(tempfile.mkdtemp())
-        p = d / f"{stem}.pdf"
+        p = self.root / f"{stem}.pdf"
         p.write_bytes(b"%PDF-1.4 fake content for hashing")
         return p
 
     def test_short_stem_unchanged(self):
         pdf = self._mkpdf("grollius2022optimized")
-        staging, engine = _staging_paths(pdf, DEEP_BASE)
+        staging, engine = _staging_paths(pdf, self.base)
         self.assertTrue(staging.name.startswith("grollius2022optimized-"))
         self.assertEqual(engine, pdf)  # 短 stem 不建别名，原样直通
         # 不触发目录创建（短路返回，无副作用）
@@ -38,7 +40,7 @@ class TestStagingPaths(unittest.TestCase):
 
     def test_long_stem_shortened_and_aliased(self):
         pdf = self._mkpdf("A" * 120 + " Very Long Paper Title " + "x" * 80)
-        staging, engine = _staging_paths(pdf, DEEP_BASE)
+        staging, engine = _staging_paths(pdf, self.base)
         self.assertLessEqual(len(staging.name), 31)  # 24 + 1 + 6
         self.assertTrue(str(engine).endswith(".pdf"))
         self.assertEqual(engine.parent, staging)
@@ -52,15 +54,14 @@ class TestStagingPaths(unittest.TestCase):
 
     def test_boundary_40_chars_not_aliased(self):
         pdf = self._mkpdf("b" * 40)
-        staging, engine = _staging_paths(pdf, DEEP_BASE)
+        staging, engine = _staging_paths(pdf, self.base)
         self.assertEqual(engine, pdf)
         self.assertTrue(staging.name.startswith("b" * 40 + "-"))
 
     def test_xml_suffix_preserved(self):
-        d = Path(tempfile.mkdtemp())
-        p = d / ("c" * 120 + ".xml")
+        p = self.root / ("c" * 120 + ".xml")
         p.write_bytes(b"<article/>")
-        _staging, engine = _staging_paths(p, DEEP_BASE)
+        _staging, engine = _staging_paths(p, self.base)
         self.assertTrue(str(engine).endswith(".xml"))
         self.assertTrue(engine.exists())
 

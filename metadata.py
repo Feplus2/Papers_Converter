@@ -23,7 +23,7 @@ _YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
 
 
 def extract_metadata(content_list: list[dict], use_llm: bool = True,
-                     zotero_meta: dict | None = None) -> dict:
+                     zotero_meta: dict | None = None, *, allow_crossref: bool = True) -> dict:
     """
     从 content_list 提取论文元数据。
 
@@ -41,6 +41,7 @@ def extract_metadata(content_list: list[dict], use_llm: bool = True,
         content_list,
         title=(zotero_meta or {}).get("title", "") or "",
         doi=(zotero_meta or {}).get("doi", "") or "",
+        use_llm=None if use_llm else False,
     )
 
     # 收集前几页的文本块（跳过噪声类型和封面页；剔除下载水印行——
@@ -84,7 +85,7 @@ def extract_metadata(content_list: list[dict], use_llm: bool = True,
 
     # CrossRef 兑底：仍有必填/主要字段缺失且有 DOI 时（契约建议的最后兑底）
     still_missing = [f for f in ("title", "abstract", "date", "container-title") if not meta.get(f)]
-    if still_missing and meta.get("doi"):
+    if allow_crossref and still_missing and meta.get("doi"):
         logger.info(f"  字段 {still_missing} 仍缺失，按 DOI 查 CrossRef 兑底...")
         cr = _crossref_fallback(meta["doi"])
         for key, val in cr.items():
@@ -279,29 +280,50 @@ def _rule_extract(early_blocks: list[dict], full_list: list[dict]) -> dict:
                     meta["author"] = authors
                 break
 
-    # --- Journal (container-title) ---
-    for block in early_blocks:
-        text = block.get("text", "")
-        # 常见模式: "Published in\nScience" 或 footer 中的期刊名
-        if text.lower().startswith("published in"):
-            idx = early_blocks.index(block)
-            if idx + 1 < len(early_blocks):
-                meta["container-title"] = early_blocks[idx + 1]["text"].strip()
-            break
-    if "container-title" not in meta:
-        for block in full_list[:30]:
-            if block["type"] == "footer":
-                text = block.get("text", "")
-                # "Adv. Mater. 2005, 17, No. 7" 模式
-                m = re.match(r"^([A-Z][a-z]*\.?\s*(?:[A-Z][a-z]*\.?\s*)+)", text)
-                if m and len(m.group(1)) > 5:
-                    meta["container-title"] = m.group(1).strip()
-                    break
+    # 封面和页眉中的刊名有独立格式证据，即使该页不参与摘要提取也可采用。
+    journal = _journal_from_front(full_list)
+    if journal:
+        meta["container-title"] = journal
 
     # --- Zotero key (from folder name, passed externally) ---
     # 这个在 pipeline 中设置
 
     return meta
+
+
+def _journal_from_front(blocks: list[dict]) -> str | None:
+    """只认封面显式刊名、期刊抬头或带卷号/年份的页眉页脚。"""
+    front = [b for b in blocks[:80] if b.get("page_idx", 0) <= 1]
+    for i, b in enumerate(front):
+        text = (b.get("text") or "").strip()
+        # 机构仓储封面可能把 "Published in" 与刊名拆成两个块。
+        m = re.fullmatch(r"published in[ \t]*:?[ \t]*(?:\n+(.+))?", text, re.I)
+        if m:
+            title = m[1]
+            if not title and i + 1 < len(front):
+                nxt = front[i + 1]
+                if nxt.get("type") == "text" and nxt.get("page_idx") == b.get("page_idx"):
+                    title = (nxt.get("text") or "").strip()
+            if title and re.fullmatch(r"[^<>:\n]{2,100}", title) and not title.isdigit():
+                return title
+    for b in front:
+        if b["type"] not in ("header", "footer"):
+            continue
+        text = (b.get("text") or "").strip()
+        bilingual = re.match(r"^([\u4e00-\u9fff]{2,20})\s*\n[A-Z ]*JOURNAL\b", text)
+        if bilingual:
+            return bilingual[1]
+        text = " ".join(text.split())
+        if re.fullmatch(r"Journal of [A-Z][A-Za-z &\-]{2,75}", text):
+            return text
+        m = re.match(r"^([A-Z][A-Za-z .&\-]{2,75}?)\s+"
+                     r"(?:(?:\|\s*)?Vol(?:ume|\.)?\s+\d+\b|\|\s*\(\d{4}\)\s*\d+:)", text)
+        if m and re.search(r"\b(?:19|20)\d\d\b", text):
+            return m[1]
+        m = re.match(r"^([A-Z][a-z.]+(?: [A-Z][a-z.]+)+)\s+(?:19|20)\d\d,\s+\d+", text)
+        if m:
+            return m[1]
+    return None
 
 
 def _fallback_abstract(early_blocks: list[dict]) -> str | None:
@@ -318,6 +340,14 @@ def _fallback_abstract(early_blocks: list[dict]) -> str | None:
             break
     if title_idx is None:
         return None
+    # IOP 下载首页常在同题名后跟 "You may also like"；第二页重复标题
+    # 才是作者、单位及摘要的起点。只在标题完全相同且换页时改用第二处。
+    first = early_blocks[title_idx]
+    for i, b in enumerate(early_blocks[title_idx + 1:], title_idx + 1):
+        if (b.get("page_idx") == 1 and first.get("page_idx") == 0
+                and b.get("text_level") == 1 and b.get("text") == first["text"]):
+            title_idx = i
+            break
 
     for b in early_blocks[title_idx + 1:]:
         # 碰到章节标题（text_level>=2）就停止
