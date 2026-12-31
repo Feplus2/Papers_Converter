@@ -2,14 +2,13 @@
 
 论文 PDF / XML → Pandoc Markdown 转换管线（SageRead 论文模块的上游 sidecar，与 books_converter 同级）。
 
-输入：PDF（经可插拔解析引擎；仓库默认 PaddleOCR-VL（`config.py`），Better
-SageRead 集成默认 MinerU-VLM 强制 OCR）、出版社全文 XML（JATS / Elsevier 变体，
+输入：PDF（独立 CLI 默认 `PaddleOCR-VL-1.6`，SageRead 桌面默认选择 MinerU
+云端 `vlm` 并请求 OCR）、出版社全文 XML（JATS / Elsevier 变体，
 本地确定性解析，见"XML 管线"节）或已解析产物（`content_list.json`）。
 输出：`{slug}/paper.md + images/ + source.pdf`（XML 输入时拷为 `source.xml`；
 有参考文献区时附增量产物 `references.json`），格式契约见 SageRead `docs/paper-format-contract.md`。
-早期引擎调研见 `docs/ocr-providers.md`（2026-08-03 止的历史档案，部分结论已被
-2026-08-11 光栅重裁推翻，见该文文首标注）。
-最近一次 [仓库审查与离线回归](docs/review-2026-12.md) 记录了实测结果、对照方法和需要人工复核的样本。
+[OCR 接口与实际模型 ID](docs/ocr-models-2026-12-29.md) 核对了 MinerU 云端与开源版本的区别、PaddleOCR-VL 1.8 对照方式和 GLM-OCR 的使用范围。
+[转换与阅读回归](docs/reader-integration.md)说明了原表、引文、读序和桌面导入的测试范围与限制。上一阶段的[桌面实读与基线](docs/review-2026-12.md)另有记录。
 
 ## 快速开始
 
@@ -40,9 +39,9 @@ python -m venv .venv
 #   --no-llm        关闭 LLM，仍可提交 OCR、查询 Crossref 和下载 XML 配图
 #   --no-ocr        提交 PDF 时不强制文字识别，仍会调用解析引擎
 #   --skip-mineru   直接传 PDF 时只复用 _staging，缺缓存报错，适用于所有引擎
-#   --provider X    指定 Stage 1 解析引擎（内置 mineru / paddleocr；glm 已下线，代码保留不推荐）
-#   --model X       引擎后端 A/B（如 MinerU 的 vlm / pipeline）
-#   --no-links      不保留 PDF 原生链接（默认启用，见 link_extractor.py；A/B 用）
+#   --provider X    指定 Stage 1 解析引擎（mineru / paddleocr，glm 仅手动指定）
+#   --model X       显式选择云端模型（如 MinerU 的 vlm / pipeline，或 PaddleOCR-VL-1.8）
+#   --no-links      仅关闭 PDF 原生链接，不关闭 XML 关系解析、原表或文献切分
 #   --headless      单篇 PDF 或 XML 输出 JSON 行进度，普通日志写入 stderr
 #   --limit N       批量模式只检查按目录名排序的前 N 个目录
 #   -o DIR          输出目录（默认 ./output）
@@ -50,7 +49,14 @@ python -m venv .venv
 
 直接传 PDF 且启用 `--offline` 时，需要同一个输出根目录下已有匹配的 `_staging` 缓存。已有 `*_content_list.json` 的用户可直接传缓存目录或 Zotero key。`--all` 默认读取缓存，缺缓存或超出页数上限的目录单列为跳过。批次内有失败或没有一篇成功时返回非零退出码。`--all --reparse` 会重新提交 PDF，不能与 `--offline`、`--skip-mineru` 同用。
 
-同名目录通过 Zotero key 或无 key 时的源文件内容辨别归属。重转同一篇时，`paper.md`、`references.json`、`source.pdf` / `source.xml` 和整个 `images/` 都由转换器管理。请把手工笔记和自备图片放在这些路径之外。对比版本时用不同的 `-o` 目录。
+同名目录通过 Zotero key 或无 key 时的源文件内容辨别归属。重转同一篇时，`paper.md`、`references.json`、`conversion-audit.json`、`source.pdf` / `source.xml` 和整个 `images/` 都由转换器管理。请把手工笔记和自备图片放在这些路径之外。读序调整和文献重新切分可能改变阅读器的分块索引，重转有批注或译文的论文时请用独立的 `-o` 目录。
+
+## 原表、文献与来源记录
+
+- 有对应 PDF 时，表题前提供“核对原表”折叠区，跨页表按页保留图片。局部范围不可靠时显示“核对原页”。HTML 表格仍可检索和复制。“数值分行待核”提示有单元格可能合并了多行，请对照原图读取数值、单位和脚注。没有原件或出版方原表配图时不生成模拟原表。
+- PDF 模式继续使用原有识别结果。转换器独立读取原 PDF 的文字、坐标和跳转。先核对参考文献，再给证据充分的正文、表内引文、上标和作者年份引用加链接。无原生内部跳转时不按数字猜链接。无编号文献用独立的 `bib-pdf-*` 锚点，保留印刷标签。
+- 原页能验证的错序在清洗前局部纠正。`conversion-audit.json` 记录源文件和成品摘要、正文段落来源、表图、链接、改动 `changes` 与待核项 `review`。页码从 1 起，源块序号从 0 起。段落序号指转换器内部数据。头部 `source.coordinates` 描述来源框的单位，原表 `clip` 和 `body` 用 PDF 点。此文件供本地复核，阅读正文无需读取。
+- 新生成的 PDF 解析缓存携带 `parse-source.json`，用于核对原件和内容摘要，记录引擎、模型、OCR 请求和坐标来源。缓存摘要不匹配时停止复用。旧缓存不回填未知参数，几何检查受坐标来源和可用文字层限制。手动指定 `--provider` 前请确认缓存的实际坐标单位。
 
 ## 配置（.env）
 
@@ -59,9 +65,10 @@ python -m venv .venv
 | `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL` | LLM：补 abstract、标题结构分类、结构判定仲裁（可选） |
 | `OCR_PROVIDER`(paddleocr) | Stage 1 解析引擎选择（契约见 `ocr_provider.py`；早期三方调研见 `docs/ocr-providers.md`） |
 | `MINERU_TOKEN` / `MINERU_MODEL`(vlm) / `MINERU_TIMEOUT` / `MINERU_CHUNK_SIZE`(200) | MinerU 云解析（`MINERU_MODEL=pipeline` 换确定性 pipeline 后端——退化失控/内容缺失时的兜底角色，一般由管线自动切换，无需手动指定） |
-| `GLM_OCR_API_KEY` / `GLM_OCR_BASE_URL` / `GLM_OCR_TIMEOUT` / `GLM_OCR_CHUNK_SIZE`(100) | GLM-OCR 解析——**已下线**（代码保留，不推荐；不在换引擎兜底链中） |
+| `GLM_OCR_API_KEY` / `GLM_OCR_BASE_URL` / `GLM_OCR_TIMEOUT` / `GLM_OCR_CHUNK_SIZE`(100) | GLM-OCR 仅供 CLI 显式调用。请求固定使用 `glm-ocr`，不参与自动兜底 |
 | `PADDLEOCR_TOKEN` / `PADDLEOCR_API_URL` / `PADDLEOCR_MODEL`(PaddleOCR-VL-1.6) / `PADDLEOCR_TIMEOUT` | PaddleOCR-VL 解析（百度 AI Studio 异步 job API，有每日页数配额） |
 | `FIGURE_MERGE`(on) | 图组并集重裁开关（见"图组并集重裁"节） |
+| `TABLE_SOURCES`(on) | 随文导出原表图片和折叠入口。设为 `false` 可关闭，表格文字和 PDF 链接开关独立 |
 | `PDF_LINKS`(on) | 解析 PDF 原生链接，`--no-links` 可对单次运行关闭 |
 | `REFS_JSON`(on) | 输出参考文献侧文件，关闭后仍保留正文条目及锚点 |
 | `ARTICLE_BOUNDARY`(on) | 脏 PDF 文章边界切分（见"结构判定"节） |
@@ -91,7 +98,7 @@ ocr_provider.py      Stage 1 引擎抽象：产物契约 + 注册表（早期多
 stage1_layout.py     layout 系引擎共享转换：标签映射、图注挂回图片块、公式伪影规范化
 stage1_mineru.py     MinerU Provider：云解析（分片/重试）→ content_list + images
 stage1_paddleocr.py  PaddleOCR-VL Provider：百度 AI Studio 异步 job API（≤1000 页/任务）
-stage1_glm.py        GLM-OCR Provider：已下线（代码保留，不推荐；不在兜底链中）
+stage1_glm.py        GLM-OCR Provider：CLI 保留手动入口，不在自动兜底链中
 stage1_xml.py        Stage 1 XML 适配器：JATS/Elsevier XML → content_list + images
                      + xml_meta + xml_references（本地确定性，无 OCR/VLM；见"XML 管线"节）
 metadata.py          元数据（规则/LLM/CrossRef；Zotero 优先经 zotero_meta.py）
@@ -102,6 +109,12 @@ content_processor.py 正文 IR：噪声清除、封面页检测、表格处理�
                      图组编号、段落合并、跨页续表合并、游离图注绑回（含幻影
                      图注识别）、公式 \tag 伪影去重
 figure_merger.py     图组并集重裁：碎图块 bbox 并集 → 源 PDF 整幅光栅化重裁（见专节）
+conversion_audit.py  解析缓存校验、来源和局部修改记录
+pdf_order.py         读序校验、图内文字与正文分离、文献的位置核对
+table_sources.py     原表图、续页核对、表内公式与数值分行检查
+table_citations.py   带原生跳转证据的表内文献链接
+author_year.py       作者年份引文与无编号条目对齐
+xml_links.py         出版社 XML 目标登记与前向引用解析
 link_extractor.py    PDF 原生链接、页内文字定位与锚点
 reference_parser.py  条目切分、同页文字层核对、DOI 与可选 LLM 字段提取
 renderer.py          Pandoc MD 渲染（frontmatter/正文/图片复制，UTF-8+LF）
@@ -132,6 +145,7 @@ PDF 之外的第二条输入路：出版社全文 XML → 与 PDF 路径同构�
 - **结构化参考文献**：`<ref-list>` 直接提取为 xml_references.json（references.json
   同 schema、`source="xml"`，比 PDF 路径的正则+LLM 重建可靠），可选 LLM 补齐字段
   （XML 结构化字段优先，冲突不覆盖）。
+- **原生关系**按 JATS `rid` 或 Elsevier `refid` 查找对应类型的唯一目标。支持前向引用、可逐个配对的引用组、图表、章节、公式和脚注。标签与目标冲突、目标不存在或重复时保留可见原文并记录原因。`--no-links` 只控制 PDF。HTML 表格内跳转可使用 `table-*` 别名定位正文目标。
 - **公式**：tex-math 优先，`mml:math` 走 mathml_tex 转换；graphic 形态公式降级占位。
 - **图片**：本地 href 同目录/子目录拷入；Springer Nature 远端图（MediaObjects/ 相对名）
   按 DOI 规则构造 media.springernature.com URL 下载全图，失败走既定降级（图注文本保底）。
@@ -176,11 +190,15 @@ Stage 1 的 VLM 引擎在长枚举内容上偶发"模式延续"失控（真实�
 1. **同引擎重试**与退化检测共用 `MAX_STAGE1_RETRIES` 次重试额度。
 2. **换引擎兜底链**（`_fallback_candidates`）：优先另一家 VLM
    （paddleocr ↔ MinerU-VLM），MinerU pipeline 后端殿后；只列有 Token
-   可用的引擎（GLM 已下线不在链中）。已经尝试过的兜底后端跳过。
+   可用的引擎（项目未将 GLM 纳入此链）。已经尝试过的兜底后端跳过。
 3. **择优交付**按正文是否退化、严重问题数、图表数、页标记数依次比较。
    各次解析独立暂存，最终正文、解析缓存和 done 事件取自同一次尝试。
 4. 链尽仍不完整时照常交付，done 事件打标 `"incomplete": true` 并附
    `"qc_warnings"`（与 `"degenerate": true` 同通道），SageRead 侧据以提示。
+
+单篇 PDF 先为每个候选稿生成规则文献条目。选稿后，只有交付稿进入辅助模型的文献字段补全环节，长列表仍按批处理。补全失败或条目的编号、原文、顺序不一致时保留规则文件。`--offline`、`--no-llm`、关闭 `REFS_JSON` 或没有辅助模型密钥时跳过。候选稿仍可能调用元数据或结构辅助模型。
+
+仅当媒体存在且首条图片附注中的图号足够明确，才会识别 `Fig. 2 |Outcomes …` 这类竖线后缺空格的图题。遇到冲突时不改动。更改记录保存在 `conversion-audit.json` 的 `figure.caption_from_note` 中。
 
 WARN 级检查（`qc_paper_md`，只打日志不阻断）：References 出现在正文节之前、
 References 区超长单段（软换行堆叠）等结构异常信号。
@@ -199,7 +217,7 @@ MinerU 布局检测会把一张 Figure 拆成多个块（子图 a/b/c 各一块�
 - **mineru**：content_list bbox 为 0-1000 归一化（退化降级后产物同此语义）
 - **paddleocr**：block_bbox 为 API 页渲染像素，实测 2 px/pt（144 DPI，
   值/2 即 pt；经 stage1_layout 透传入 content_list）
-- 其他 provider（含 GLM，已下线）：未核实，整体跳过合并保持原产物
+- 其他 provider（含 GLM）：坐标单位未核实，整体跳过合并保持原产物
 
 `FIGURE_MERGE` 默认开。直接传入解析目录、Zotero key 或 `--all` 复用缓存时，
 默认保留碎图，确认缓存的坐标单位和引擎一致后可显式指定
@@ -232,13 +250,14 @@ OCR 引擎都复现，根因在引擎产物之后的规则层）。现行三个�
 
 ```bash
 .venv/Scripts/python qc_scan.py [output_dir]
-.venv/Scripts/python qc_scan.py output_trial --json --strict
+.venv/Scripts/python qc_scan.py output_trial --review --json --strict
 ```
 
 机械检查：frontmatter 必填字段、表格组对账（跨页续表算一组，与 converter 同判据）、
 图片缺失或重用、正文 `<sup>/<sub>` 残留、CR 字符、非法 `$^{\*}$`、H1 数量、
-站内链接与锚点、文献编号及 XML 图注占位。可检查单篇或整批。默认只报告，
-`--strict` 在未找到论文或有提示时退出码为 1，`--json` 输出完整清单。
+站内链接与锚点、文献编号、表内数学语法、已有来源记录的正文与原件摘要及 XML 图注占位。
+可检查单篇或整批。默认只报告，`--strict` 在未找到论文或 `issues` 非空时退出码为 1。
+`--review` 另列来源记录中的待核项，`--json` 输出完整清单。`review` 不改变退出码，同一根因可能出现在两份清单中。
 注意表组对账的"源"是解析缓存目录（`ZOTERO_PARSED_DIR`，不存在时自动跳过
 该项），跨引擎对比会虚增异常。
 
@@ -258,11 +277,13 @@ OCR 引擎都复现，根因在引擎产物之后的规则层）。现行三个�
 - `test_stage1_xml`：XML 管线（fixtures 见"XML 管线"节，离线可跑）
 - `test_pipeline`、`test_providers`、`test_qc_scan` 覆盖模拟引擎、命令行、缓存、落盘回滚与验收
 - `test_links`、`test_reference_parser`、`test_content_fixes` 覆盖页面文字对齐、文献、图表和数学表达式
+- `test_source_tables`、`test_native_citations`、`test_xml_relations`、`test_pdf_order` 覆盖续表、原链、冲突、读序和拒绝自动修复的反例
 
 ## 已知局限（诚实清单）
 
 - **图片与图注**仍需抽查。跨页、面积过大、多个图号冲突的组会保留碎图。
   头像、末尾集中收录的图版、无文字层的扫描件仍可能错配。离线 XML 可能只有图注。
+- **原表预览**会增加图片体积。原图可用于校对，机器表格的数值与行列对应关系仍须核实。长表显示、译文内链与旧批注的定位取决于阅读器版本。
 - **文献编号**依赖版式和可核对的文字层。单双栏顺序错误、缺行、补充材料重新编号均需复核。
 - **脚注**按 SageRead 支持的 Pandoc 定义保留。没有正文调用点的脚注在 Pandoc 单独导出时会警告并可能不显示。
 - **MinerU 版面缺陷**：双栏页正文可能被并进表格 HTML（已按判据拆出，但保守判据不保证全覆盖）；
