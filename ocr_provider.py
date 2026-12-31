@@ -10,7 +10,7 @@
     {stem}.md                  引擎直出的 markdown（留档，下游不消费）
     images/                    裁剪好的图片文件（content_list 的 img_path 指向文件名）
 
-设计决策与候选引擎调研见 docs/ocr-providers.md。
+现行接口和模型标识核对见 docs/ocr-models-2026-12-29.md。
 新增引擎：实现 OcrProvider 协议并 register()，或在 _BUILTIN 里登记懒加载入口。
 """
 
@@ -21,6 +21,18 @@ from typing import Any, Callable, Protocol
 import config
 
 logger = logging.getLogger(__name__)
+
+
+def request_model(name: str, override: str | None = None) -> str | None:
+    """HTTP 请求使用的模型标识。云端别名不代表可核实的权重版本。"""
+    if name == "mineru":
+        return override or config.MINERU_MODEL
+    if name == "paddleocr":
+        return override or config.PADDLEOCR_MODEL
+    if name == "glm":
+        # 旧适配器只使用 layout_parsing 的固定模型，不能把被忽略的参数记入缓存。
+        return "glm-ocr"
+    return override
 
 
 class OcrProvider(Protocol):

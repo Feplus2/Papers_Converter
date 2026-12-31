@@ -16,6 +16,7 @@ import yaml
 from content_processor import ProcessedBlock
 from link_extractor import block_anchor_id
 from paper_output import HTML_IMAGE_RE
+from table_sources import proof_html, write_table_sources
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,9 @@ def render_paper(
     source_xml: Path | None = None,
     images_source_dir: Path | None = None,
     link_anchors: set | None = None,
+    coord_space: str | None = None,
+    audit: dict | None = None,
+    native_links=None,
 ) -> Path:
     """
     渲染论文为 Pandoc Markdown 并输出到目录。
@@ -73,12 +77,17 @@ def render_paper(
     frontmatter_str = _render_frontmatter(metadata)
 
     # 渲染正文
+    write_table_sources(blocks, source_pdf, images_out_dir, coord_space, audit,
+                        xml_images=images_source_dir if source_xml else None, native_links=native_links)
     body_str = _render_body(blocks, images_source_dir, images_out_dir,
                             link_anchors=link_anchors)
     if images_source_dir and "<img" in body_str.lower():
         media = {}
+        generated = {p["image"] for b in blocks for p in getattr(b, "proof", [])}
 
         def copy_cell_image(m):
+            if m[2] in generated:
+                return m[0]
             src = m[2][len("images/"):]
             ext = Path(src).suffix.lower()
             if ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".tif", ".tiff", ".bmp"):
@@ -195,6 +204,9 @@ def _copy_image(images_source_dir: Path, src: str, images_out_dir: Path, name: s
     logger.warning(f"  图片未找到或路径无效: {src}")
 
 
+_TABLE_HREF = re.compile(r'<a href="#((?:ref|fn|fig|tab|eq|sec)-[\w.-]+)">')
+
+
 def _render_body(
     blocks: list[ProcessedBlock],
     images_source_dir: Path | None,
@@ -206,6 +218,10 @@ def _render_body(
     prev_kind = None
     emitted_anchors: set = set()  # 锚点去重：同 id 只发射第一次（重复标题/重号图）
     legend_count = 0
+    # 译文模式整段替换，HTML 表格却原样保留。给表内目标在段落外另留一个
+    # 不占分块的定位点。原段内的 ref-N 仍由原文和双语视图用于文献卡片。
+    table_targets = {aid for block in blocks if block.kind == "table"
+                     for aid in _TABLE_HREF.findall(block.content) if link_anchors and aid in link_anchors}
 
     def _anchor_line(block) -> str | None:
         """P1 锚点：块在链接目标集合内且未发射过 → 行内 HTML 锚点标记"""
@@ -214,6 +230,8 @@ def _render_body(
         aid = block_anchor_id(block)
         if aid and aid in link_anchors and aid not in emitted_anchors:
             emitted_anchors.add(aid)
+            if aid in table_targets:
+                lines.extend([f'<div><a id="table-{aid}"></a></div>', ""])
             return f'<a id="{aid}"></a>'
         return None
 
@@ -289,6 +307,8 @@ def _render_body(
                 caption, re.S)
             if m:
                 alt = m.group(1)
+            elif block.kind == "table_image" and (label := re.match(r"Table\s+\d+(?:\.\d+)*\b", caption, re.I)):
+                alt = label[0]
             elif caption and len(caption) <= 30:
                 # 无 "标签: 正文" 结构的短标签（如子图 "Figure 4 (a)"）
                 alt = caption
@@ -323,13 +343,18 @@ def _render_body(
             # HTML 表体原样输出（契约 §四：复杂表格用 HTML <table>）；
             # caption 作独立段落置于表前，表前后留空行避免被 CommonMark
             # HTML 块吞掉后续正文
+            # 不插在题注和表体之间，不用 Markdown 图片，避免改变阅读器的块及图表目录。
+            proof = proof_html(getattr(block, "proof", []), getattr(block, "numeric_review", 0))
+            if proof:
+                lines.extend([proof, ""])
             anchor = _anchor_line(block)
             if anchor:
                 lines.append(anchor)
             if block.caption:
                 lines.append(block.caption)
                 lines.append("")
-            lines.append(block.content)
+            lines.append(_TABLE_HREF.sub(
+                lambda m: f'<a href="#table-{m[1]}">' if m[1] in table_targets else m[0], block.content))
 
         prev_kind = block.kind
 

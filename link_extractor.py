@@ -31,6 +31,7 @@ import logging
 import re
 import unicodedata
 from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -106,17 +107,19 @@ def block_anchor_id(block) -> str | None:
     """计算块对应的锚点 id（renderer 发射与注入器目标映射共用，保证一字不差）。
 
     heading → sec-<slug>；reference → ref-N（首部 [N]/N. 解析；解析不到 → None，
-    无编号条目无法校验编号一致性，按"宁缺毋滥"不生成锚点）；
+    作者年份制另以核实过的 bib-pdf-* 锚点定位，不冒充带号卡片）；
     image/table_image/table → fig-N / tab-N（N 取图注/表注编号，无编号 → None）。
     """
-    if block.kind == "paragraph":
-        # XML 媒体缺失时目标仍是出版方给出的图注/表注。
-        aid = getattr(block, "xml_anchor", None)
-        return aid if aid and re.fullmatch(r"(?:fig|tab)-\d+(?:\.\d+)*", aid) else None
+    aid = getattr(block, "xml_anchor", None)
+    if aid and re.fullmatch(r"(?:fig|tab|ref|sec|eq|fn)-(?:xml-)?\d+(?:\.\d+)*", aid):
+        return aid
     if block.kind == "heading":
         s = _slug(block.content or "")
         return f"sec-{s}" if s else None
     if block.kind == "reference":
+        aid = getattr(block, "bibliography_anchor", None)
+        if aid and re.fullmatch(r"bib-pdf-[0-9a-f]{20}", aid):
+            return aid
         n = ref_entry_num(block.content or "")
         return f"ref-{n}" if n else None
     if block.kind in ("image", "table_image"):
@@ -337,6 +340,8 @@ class LinkResult:
     injected: int = 0
     dropped: int = 0
     stats: dict = field(default_factory=dict)  # 类别 -> [注入数, 放弃数]
+    verification: dict = field(default_factory=dict)
+    table_probes: list = field(default_factory=list)
 
 
 def _link_rect(page: _Page, lk: _Link):
@@ -481,20 +486,14 @@ def _find_swallowed_marker(lk: "_Link", label: str, blocks: list,
     s0 = _raw_to_skel(page, lk.c0, forward=True)
     if s0 is None:
         return None
-    for idx, b in enumerate(blocks):
+    for idx in aligner.by_page.get(lk.page, ()):
+        b = blocks[idx]
         if b.kind not in _INJECTABLE_KINDS:
             continue
-        if getattr(b, "src_page", None) not in (lk.page, lk.page - 1):
-            continue
         bm = aligner.block_map(idx)
-        if bm is None:
+        if bm is None or lk.page not in bm.offsets:
             continue
-        if lk.page == bm.frame_page:
-            f0 = s0
-        elif bm.page1_off is not None and lk.page == bm.frame_page + 1:
-            f0 = bm.page1_off + s0
-        else:
-            continue
+        f0 = bm.offsets[lk.page] + s0
         for a, b_, sz in bm.segs:
             end_f = a + sz          # 等值段页侧终点（不含）
             if not (0 <= f0 - end_f <= 3):
@@ -535,7 +534,7 @@ def _find_standalone_sup_marker(lk: "_Link", label: str, blocks: list,
     for idx, b in enumerate(blocks):
         if b.kind not in _INJECTABLE_KINDS:
             continue
-        if getattr(b, "src_page", None) not in (lk.page, lk.page - 1):
+        if lk.page not in _source_pages(b):
             continue
         content = b.content or ""
         spans = math_spans.get(idx)
@@ -575,6 +574,7 @@ def _find_standalone_sup_marker(lk: "_Link", label: str, blocks: list,
 # 无 ^ 包裹的裸数字附录形态（"$f^{-4/3}2$"）不在此列——沿用脚注版
 # _split_math_core 逐号剥离判据
 _CIT_SUP_WHOLE_RE = re.compile(r"^\^\{?(\d[\d,;\s–—-]*?)\}?\s*$")
+_CIT_SUP_PAIRED_RE = re.compile(r"_\{(\d+(?:\.\d+)?)\}\^\{(\d{1,4})\}")
 _CIT_SUP_TAIL_RE = re.compile(r"^(.*?)\^\{?(\d[\d,;\s–—-]*?)\}?\s*$", re.S)
 
 
@@ -584,7 +584,7 @@ def _cit_sup_replacement(span: str, pend: list) -> str | None:
     pend: 落入该段且已解析出目标的引文链接 [(编号, 目标)]（目标由 PDF 原生
     dest 确定，非编造）。段芯须为整段或尾吞形态；簇的数字令牌与 pend 编号
     须一一对应（簇里缺一个号的链接就整段放弃，绝不拆一半）。返回
-    "[[19](#ref-19), [20](#ref-20)]"（整段）或 "$SIBs$[[19](#ref-19), …]"
+    "<sup>[19](#ref-19), [20](#ref-20)</sup>"（整段）或 "$SIBs$<sup>…</sup>"
     （尾吞，余部保持数学段原样）；任一条件不满足 → None（维持原数学段）。
     """
     core = span[1:-1]
@@ -613,7 +613,8 @@ def _cit_sup_replacement(span: str, pend: list) -> str | None:
     linked = re.sub(r"\d+",
                     lambda mm: f"[{mm.group(0)}]({targets[mm.group(0)]})",
                     cluster)
-    out = f"[{linked}]"
+    # 这里原文明确标了上标。只把有证据的引文移出数学区，保留分隔符和上标位置。
+    out = f"<sup>{linked}</sup>"
     return f"${rest}$" + out if rest is not None else out
 
 
@@ -626,7 +627,7 @@ def _place_unique_citation(lk: _Link, num: str, blocks: list,
     for idx, b in enumerate(blocks):
         if b.kind not in _INJECTABLE_KINDS:
             continue
-        if getattr(b, "src_page", None) not in (lk.page, lk.page - 1):
+        if lk.page not in _source_pages(b):
             continue
         start = 0
         while True:
@@ -795,16 +796,26 @@ _INJECTABLE_KINDS = {"paragraph", "reference", "image", "table_image", "footnote
 _TARGETABLE_KINDS = _INJECTABLE_KINDS | {"heading", "table", "equation"}
 
 
+def _source_pages(block):
+    """有跨页证据时跳过夹在段落中间的整页图表。单框 OCR 仍须兼顾下一页。"""
+    first = getattr(block, "src_page", None)
+    if first is None:
+        return ()
+    if block.kind == "paragraph":
+        pages = {p["page"]-1 for p in getattr(block, "source_parts", ()) if p.get("page")}
+        if first in pages and len(pages) > 1:
+            return tuple(sorted(pages))
+    return first, first + 1
+
+
 class _BlockMap:
-    """一个最终块与其源页（含下一页，跨页合并段）骨架的对齐结果。"""
+    """一个最终块与其源页骨架的对齐结果。"""
 
-    __slots__ = ("idx", "frame_page", "frame_skel", "page1_off", "segs", "bskel", "b2o")
+    __slots__ = ("idx", "offsets", "segs", "bskel", "b2o")
 
-    def __init__(self, idx, frame_page, frame_skel, page1_off, segs, bskel, b2o):
+    def __init__(self, idx, offsets, segs, bskel, b2o):
         self.idx = idx
-        self.frame_page = frame_page      # 对齐坐标系的起始页
-        self.frame_skel = frame_skel
-        self.page1_off = page1_off        # 第二页在坐标系中的起始下标（无则 None）
+        self.offsets = offsets            # 各源页在坐标系中的起始下标
         self.segs = segs                  # [(frame_start, block_skel_start, size)] 等值段
         self.bskel = bskel
         self.b2o = b2o                    # 块骨架下标 → 块原文下标
@@ -852,16 +863,15 @@ class _Aligner:
     def __init__(self, pages: list, blocks: list):
         self.pages = pages
         self.blocks = blocks
-        self._frames: dict[int, tuple[str, int | None]] = {}
+        self._frames: dict[tuple, tuple[str, dict]] = {}
         self._maps: dict[int, _BlockMap | None] = {}
         self._texts: dict[int, tuple[str, list[int]]] = {}
-        # 跨页段落最多匹配本页和下一页，索引保持论文原有块序。
+        # 按实际来源页建索引，保持论文原有块序。
         self.by_page: dict[int, list[int]] = {}
         for idx, block in enumerate(blocks):
-            page = getattr(block, "src_page", None)
-            if page is not None and block.kind in _TARGETABLE_KINDS:
-                self.by_page.setdefault(page, []).append(idx)
-                self.by_page.setdefault(page + 1, []).append(idx)
+            if block.kind in _TARGETABLE_KINDS:
+                for page in _source_pages(block):
+                    self.by_page.setdefault(page, []).append(idx)
 
     def text_map(self, idx: int) -> tuple[str, list[int]]:
         if idx not in self._texts:
@@ -870,20 +880,16 @@ class _Aligner:
             self._texts[idx] = _skeletonize(text or "")
         return self._texts[idx]
 
-    def _frame(self, p0: int) -> tuple[str, int | None]:
-        """页 p0（拼接 p0+1，覆盖跨页合并段）的骨架坐标系。"""
-        fr = self._frames.get(p0)
-        if fr is not None:
-            return fr
-        s0 = self.pages[p0].skel if 0 <= p0 < len(self.pages) and self.pages[p0] else ""
-        p1 = p0 + 1
-        if p1 < len(self.pages) and self.pages[p1] is not None and self.pages[p1].skel:
-            frame = s0 + " " + self.pages[p1].skel
-            off1 = len(s0) + 1
-        else:
-            frame, off1 = s0, None
-        self._frames[p0] = (frame, off1)
-        return frame, off1
+    def _frame(self, pages: tuple) -> tuple[str, dict]:
+        if pages not in self._frames:
+            texts, offsets, size = [], {}, 0
+            for p in pages:
+                if 0 <= p < len(self.pages) and self.pages[p] and self.pages[p].skel:
+                    offsets[p] = size
+                    texts.append(self.pages[p].skel)
+                    size += len(texts[-1]) + 1
+            self._frames[pages] = (" ".join(texts), offsets)
+        return self._frames[pages]
 
     def block_map(self, idx: int) -> _BlockMap | None:
         """块 ↔ 页面对齐（difflib 等值段）。无源页信息/完全对不上 → None。"""
@@ -901,14 +907,14 @@ class _Aligner:
         bskel, b2o = self.text_map(idx)
         if not bskel:
             return None
-        frame, off1 = self._frame(p0)
+        frame, offsets = self._frame(_source_pages(b))
         if not frame:
             return None
         sm = _TextMatcher(frame, bskel)
         segs = [(i, j, n) for i, j, n in sm.get_matching_blocks() if n]
         if not segs:
             return None
-        return _BlockMap(idx, p0, frame, off1, segs, bskel, b2o)
+        return _BlockMap(idx, offsets, segs, bskel, b2o)
 
     def map_span(self, bm: _BlockMap, link: "_Link",
                  strict: bool = True) -> tuple[int, int] | None:
@@ -924,12 +930,10 @@ class _Aligner:
         if s0 is None or s1 is None or s1 < s0:
             return None
         s1 += 1
-        if link.page == bm.frame_page:
-            f0, f1 = s0, s1
-        elif bm.page1_off is not None and link.page == bm.frame_page + 1:
-            f0, f1 = bm.page1_off + s0, bm.page1_off + s1
-        else:
+        if link.page not in bm.offsets:
             return None
+        off = bm.offsets[link.page]
+        f0, f1 = off + s0, off + s1
         for a, b_, sz in bm.segs:
             if a <= f0 and f1 <= a + sz:
                 o0 = bm.b2o[b_ + (f0 - a)]
@@ -956,14 +960,10 @@ class _Aligner:
             best_idx, best_ov = None, 0
             for idx in self.by_page.get(page_no, ()):
                 bm = self.block_map(idx)
-                if bm is None:
+                if bm is None or page_no not in bm.offsets:
                     continue
-                if bm.frame_page == page_no:
-                    f0, f1 = s0, s1
-                elif bm.page1_off is not None and bm.frame_page + 1 == page_no:
-                    f0, f1 = bm.page1_off + s0, bm.page1_off + s1
-                else:
-                    continue
+                off = bm.offsets[page_no]
+                f0, f1 = off + s0, off + s1
                 ov = max(0, sum(min(f1, a + sz) - max(f0, a)
                                 for a, _b, sz in bm.segs
                                 if min(f1, a + sz) > max(f0, a)))
@@ -1031,7 +1031,270 @@ def _inside_citation(text: str, start: int, end: int, number: str) -> bool:
     return left >= 0 and right >= end and bool(_CLUSTER_FULL_RE.fullmatch(text[left:right+1]))
 
 
-def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
+_RECT_NUMBER = re.compile(
+    r"[\s\[,;\-–—]*(\d{1,4})(?:\s*[,;–—-]\s*\d{1,4})*\s*[\],.;:–—\-)]*\s*")
+_PRINTED_LABEL = re.compile(r"^\s*(?:\[(\d+)\]|\((\d+)\)|(\d+)[.)])(?!\d)")
+_PROTECTED_LINK = re.compile(
+    r"<a\b[^>]*>.*?</a>|</?[a-z][\w:-]*(?:\s+[^<>]*)?/?>|!?\[[^\[\]\n]*\]\([^\n)]*\)", re.I | re.S)
+_NOT_REFERENCE = re.compile(
+    r"(?:^|[:._/-])(?:fig(?:ure)?|tab(?:le)?|tbl|sec(?:tion)?|equ?(?:ation)?|fn|footnote|"
+    r"aff|app(?:endix)?|moesm|supp(?:lement(?:ary)?)?)(?![a-z])", re.I)
+_COLUMNLESS_BIB = re.compile(r"-bib-0*(\d{1,4})$", re.I)
+
+
+def _entry_key(s):
+    return "".join(c for c in unicodedata.normalize("NFKD", s).casefold() if c.isalnum())
+
+
+def _target_lines(page):
+    """印刷编号行及后续一小段文字。此处只建原页索引，不解码出版商书签。"""
+    lines = defaultdict(list)
+    for start, end, rect in page.lines:
+        m = _PRINTED_LABEL.match(page.skel[start:end])
+        if m:
+            prefix = _entry_key(page.skel[start + m.end():end + 100])[:22]
+            lines[m[m.lastindex]].append((rect, prefix))
+    return lines
+
+
+def _entry_at_point(page, link, number, content):
+    """目标可落在条目末行。逐行核实完整条目，定位点必须落在该条目的某一行。"""
+    wanted = _entry_key(content)
+    if not page or len(wanted) < 28:
+        return False
+    starts = [i for i, (s, e, _) in enumerate(page.lines)
+              if (m := _PRINTED_LABEL.match(page.skel[s:e])) and m[m.lastindex] == number]
+    if len(starts) != 1:
+        return False
+    matches, actual = False, ""
+    for start, end, box in page.lines[starts[0]:starts[0]+12]:
+        actual += _entry_key(page.skel[start:end])
+        if not wanted.startswith(actual):
+            return False
+        matches |= box.x0-2 <= link.dest_x <= box.x1+2 and box.y0-2 <= link.dest_y <= box.y1+2
+        if actual == wanted:
+            return matches
+    return False
+
+
+def _raised_cluster(page, page_idx, start):
+    """用印刷字框找完整上标。相邻正文必须明显更大、基线更低，普通小数不能命中。"""
+    raw, rects = page.raw, page.char_rects
+    box = rects[start]
+    if not box:
+        return None
+    h = box[3] - box[1]
+    if h <= 0:
+        return None
+
+    def same(i):
+        r = rects[i]
+        return (r and raw[i] in "0123456789,;–—-" and abs(r[3]-box[3]) < h*.15
+                and abs((r[3]-r[1])-h) < h*.15)
+
+    a, z = start, start+1
+    while a > 0 and same(a-1):
+        a -= 1
+    while z < len(raw) and same(z):
+        z += 1
+    if not a or not re.fullmatch(r"\d{1,4}(?:[,;–—-]\d{1,4})*", raw[a:z]):
+        return None
+    prev = rects[a-1]
+    if (not prev or raw[a-1].isspace() or prev[3]-prev[1] < h*1.2
+            or not h*.25 < prev[3]-box[3] < h*1.25
+            or abs(rects[a][0]-prev[2]) > h):
+        return None
+    return _Link(page_idx, a, z, raw[a:z])
+
+
+def _paired_citation(core, offset, num, page, start):
+    """仅识别 Unicode 上下标合并成的一对数字。上标必须恰好命中原链接，
+    下标须与 PDF 紧邻原字一致，且实测两组字框在同一处明显错开。"""
+    m = _CIT_SUP_PAIRED_RE.fullmatch(core)
+    if not m or m[2] != num or m.start(2) != offset:
+        return False
+    if start < len(m[1]) or page.raw[start-len(m[1]):start] != m[1]:
+        return False
+    prev, cur = page.char_rects[start-1], page.char_rects[start]
+    if not prev or not cur:
+        return False
+    h = cur[3] - cur[1]
+    return (h > 0 and abs(cur[0]-prev[2]) < h and h*.25 < prev[3]-cur[3] < h*1.25)
+
+
+def _verified_superscripts(failed, pages, blocks, aligner, refs, injections, guard, result):
+    """仅接受原生 R 编号、印刷条目和独立上标簇全部互证的情形。"""
+    proposals = defaultdict(list)
+    for lk, category in failed:
+        tag = re.fullmatch(r"R(\d{1,4})", lk.dest_name or "")
+        if not tag or lk.cluster >= 0 or not lk.dest_x or not guard(tag[1]):
+            continue
+        num = tag[1]
+        m = re.fullmatch(r"[,;–—-]?(\d+)[,;–—-]?", pages[lk.page].raw[lk.c0:lk.c1])
+        ref = blocks[refs[num][0]]
+        if (not m or m[1] != num or ref.src_page != lk.dest_page
+                or not _entry_at_point(pages[lk.dest_page], lk, num, ref.content)):
+            continue
+        start = lk.c0 + m.start(1)
+        probe = _Link(lk.page, start, start+len(num), num)
+        raised = _raised_cluster(pages[lk.page], lk.page, start)
+        choices = []
+        for i in aligner.by_page.get(lk.page, ()):
+            b = blocks[i]
+            if b.kind != "paragraph" or num not in b.content:
+                continue
+            bm = aligner.block_map(i)
+            pos = aligner.map_span(bm, probe, strict=False) if bm else None
+            if not pos or b.content[pos[0]:pos[1]] != num:
+                continue
+            # Paddle 可能将 "1980." 后的上标 7 压平成 "1980.7"。必须同时核实整簇的
+            # 字形、上下文、全部原生链接和逐条目标；链接原有文字，不补印刷范围内的中间号。
+            hit = aligner.map_span(bm, raised) if raised else None
+            if hit and hit[0] <= pos[0] < pos[1] <= hit[1]:
+                a, z = hit
+                if (b.content[a:z].translate(_CHAR_FOLD) == raised.text.translate(_CHAR_FOLD)
+                        and not b.content[max(0,a-1):a].isdigit() and not b.content[z:z+1].isdigit()
+                        and not any(v[0] < z and v[1] > a for v in injections.get(i, ()))
+                        and not any(v.start() < z and v.end() > a for pattern in (_PROTECTED_LINK, _MATH_SPAN_RE)
+                                    for v in pattern.finditer(b.content))):
+                    choices.append((i, a, z))
+            for span in _MATH_SPAN_RE.finditer(b.content):
+                a, z = span.span()
+                core = span[0][1:-1]
+                if (a < pos[0] < pos[1] < z
+                        and (_CIT_SUP_WHOLE_RE.fullmatch(core)
+                             or _paired_citation(core, pos[0]-a-1, num, pages[lk.page], start))
+                        and not any(v[0] < z and v[1] > a for v in injections.get(i, ()))
+                        and not any(v.start() < z and v.end() > a for v in _PROTECTED_LINK.finditer(b.content))):
+                    choices.append((i, a, z))
+        if len(choices) == 1:
+            proposals[choices[0]].append((lk, category, num, start))
+    kept = []
+    for (i, a, z), records in proposals.items():
+        pend = [(n, "#ref-"+n) for _, _, n, _ in records]
+        source = blocks[i].content[a:z]
+        flat = not source.startswith("$")
+        value = _cit_sup_replacement("$^{" + source + "}$" if flat else source, pend)
+        if not value:
+            continue
+        injections.setdefault(i, []).append([a, z, pend[0][1], "ref", -1, value])
+        for lk, category, num, start in records:
+            result.anchors.add("ref-"+num)
+            result.stats[category][1] -= 1
+            result.stats.setdefault("ref", [0, 0])[0] += 1
+            result.dropped -= 1
+            result.injected += 1
+            kept.append(dict(page=lk.page+1, ir=i, offset=a, raw_offset=start, number=int(num),
+                             name=lk.dest_name, source=lk.text, destination=lk.dest_page+1,
+                             xy=[lk.dest_x, lk.dest_y], **({"raised_in_pdf": True} if flat else {})))
+    if kept:
+        result.verification["superscripts"] = kept
+
+
+def _verified_citations(failed, pages, blocks, aligner, refs, injections, guard, result):
+    """原链的保守补救。目标坐标、印刷号、作者等条目开头和源端唯一括号位置必须同时成立。"""
+    stats = Counter()
+    targets, proposals, protected = {}, defaultdict(list), {}
+    has_tables = any(b.kind == "table" for b in blocks)
+    recovered = []
+    for lk, old_cat in failed:
+        if (lk.uri or not 0 <= lk.dest_page < len(pages) or not lk.dest_y
+                or not pages[lk.dest_page] or lk.printed_number or lk.cluster >= 0
+                or _NOT_REFERENCE.search(lk.dest_name or "") or _FN_DEST_RE.search(lk.dest_name or "")):
+            continue
+        raw = pages[lk.page].raw[lk.c0:lk.c1]
+        m = _RECT_NUMBER.fullmatch(raw)
+        if not m:
+            continue
+        num = m[1]
+        if (short := re.fullmatch(r"R(\d+)", lk.dest_name or "")) and short[1] != num:
+            continue
+        # 有些出版方把视图横坐标固定为左页边。只有书签也明示同一编号时
+        # 才允许按纵坐标、印刷号、同页唯一条目和作者前缀判定，不按书签推算。
+        vertical = not lk.dest_x
+        if vertical:
+            tag = _COLUMNLESS_BIB.search(lk.dest_name or "")
+            if not tag or tag[1] != num:
+                continue
+        # 书签明确属于图表、公式或脚注时不得改判为文献。
+        named = _PUB_DEST_RE.search(lk.dest_name or "")
+        if named and (_PUB_DEST_CAT[named[1].lower()] != "ref" or named[2] != num):
+            continue
+        stats["numeric_rectangles"] += 1
+        if len(refs.get(num, ())) != 1 or not guard(num):
+            stats["not_unique"] += 1
+            continue
+        ref = blocks[refs[num][0]]
+        if getattr(ref, "src_page", None) != lk.dest_page:
+            stats["different_page"] += 1
+            continue
+        if lk.dest_page not in targets:
+            targets[lk.dest_page] = _target_lines(pages[lk.dest_page])
+        lines = targets[lk.dest_page].get(num, ())
+        hits = [(r, prefix) for r, prefix in lines
+                if (len(lines) == 1 and abs(r.y0-lk.dest_y) <= 12 if vertical else
+                    abs(r.y0-lk.dest_y) <= 6 and r.x0 - 50 <= lk.dest_x <= r.x0 + 200)]
+        if len(hits) != 1:
+            stats["destination_unconfirmed"] += 1
+            continue
+        r, prefix = hits[0]
+        text = _entry_key(_REF_NUM_RE.sub("", ref.content))[:22]
+        if len(text) < (22 if vertical else 12) or not prefix.startswith(text):
+            stats["prefix_mismatch"] += 1
+            continue
+        stats["verified_target"] += 1
+        # 范围只能使用矩形实际指向的第一个可见编号，绝不推演中间号。
+        start = lk.c0 + m.start(1)
+        probe = _Link(lk.page, start, start+len(num), num)
+        choices = []
+        for i in aligner.by_page.get(lk.page, ()):
+            b = blocks[i]
+            if b.kind != "paragraph" or num not in b.content:
+                continue
+            bm = aligner.block_map(i)
+            pos = aligner.map_span(bm, probe) if bm else None
+            if not pos or not _inside_citation(b.content, *pos, num):
+                continue
+            a, z = pos
+            if i not in protected:
+                protected[i] = [(t.start(), t.end()) for rx in (_MATH_SPAN_RE, _PROTECTED_LINK)
+                                for t in rx.finditer(b.content)]
+            if (any(start_ < z and end_ > a for start_, end_ in protected[i])
+                    or b.content[b.content.find("]", z)+1:].startswith(("(", "]"))
+                    or any(inj[0] < z and inj[1] > a for inj in injections.get(i, ()))):
+                continue
+            choices.append((i, a, z))
+        first = pages[lk.page].char_rects[start]
+        last = pages[lk.page].char_rects[start+len(num)-1]
+        point = [round((first[k]+last[k+2])/2, 2) for k in (0, 1)] if first and last else None
+        if len(choices) != 1:
+            stats["source_unconfirmed"] += 1
+            if not choices and has_tables and point:
+                result.table_probes.append({
+                    "page": lk.page+1, "number": int(num), "destination": lk.dest_page+1,
+                    "xy": [round(lk.dest_x, 2), round(lk.dest_y, 2)], "name": lk.dest_name,
+                    "source": lk.text, "raw_offset": start, "category": old_cat, "point": point})
+            continue
+        proposals[choices[0]].append((lk, old_cat, num, start, r, point))
+    for (i, a, z), choices in proposals.items():
+        if len(choices) != 1:
+            stats["overlap"] += len(choices)
+            continue
+        lk, cat, num, start, rect, point = choices[0]
+        injections.setdefault(i, []).append([a, z, "#ref-" + num, "ref", -1, None])
+        result.stats[cat][1] -= 1
+        result.dropped -= 1
+        result.stats.setdefault("ref", [0, 0])[0] += 1
+        result.injected += 1
+        recovered.append({"number": int(num), "page": lk.page+1, "ir": i, "offset": a,
+                          "raw_offset": start, "destination": lk.dest_page+1,
+                          "xy": [round(lk.dest_x, 2), round(lk.dest_y, 2)],
+                          "printed_xy": [round(rect.x0, 2), round(rect.y0, 2)],
+                          "name": lk.dest_name, "source": lk.text, "point": point})
+    result.verification.update(stats=dict(stats), recovered=recovered)
+
+
+def collect_paper_links(blocks: list, source_pdf, *, ref_numbers=None) -> LinkResult | None:
     """提取 source_pdf 的原生链接并注入 blocks（就地修改 content）。
 
     返回 LinkResult（anchors 为 renderer 需发射的锚点 id 集合）；
@@ -1077,6 +1340,12 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
     cluster_pending: dict[int, list[tuple[tuple | None, str | None, str]]] = {}
     ref_math_pending: dict[tuple, list] = {}  # (块下标, 段起, 段止) -> [(编号, 目标)]
     result = LinkResult()
+    result.verification = {"internal_rectangles": sum(l.dest_page >= 0 for l in links)}
+    failed = []
+    counts = Counter(str(n) for n in ref_numbers) if ref_numbers is not None else None
+
+    def allowed(num):
+        return len(ref_index.get(num, ())) == 1 and (counts is None or counts[num] == 1)
 
     def _stat(cat: str, ok: bool):
         slot = result.stats.setdefault(cat, [0, 0])
@@ -1360,6 +1629,8 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
             break
         # 目标映射 + 校验（URI 白名单兜底要看落在哪种块里）
         target, cat = _resolve(lk, blocks[placed[0]].kind if placed else None)
+        if cat == "ref" and target and not allowed(target.removeprefix("#ref-")):
+            target = None
         fn_whole_math = False
         fn_replacement = None
         ref_replacement = None      # 引文数学段追回的自定义替换文本
@@ -1506,10 +1777,12 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
             injections.setdefault(placed[0], []).append(inj)
             _stat(cat, True)
         else:
+            if lk.dest_page >= 0 and cat in ("ref", "other"):
+                failed.append((lk, cat))
             _stat(cat, False)
 
     # 数学段内吞引文的段级整组提交：落入同一段的引文链接与簇数字令牌
-    # 一一对应才整段替换为链接化的 "[N…]" 契约形态（全有或全无；
+    # 一一对应才整段替换为带链接的上标（全有或全无；
     # 缺号/形态非法维持原数学段，不损失信息）
     for (bidx, ms, me), pend in ref_math_pending.items():
         rep = _cit_sup_replacement(blocks[bidx].content[ms:me], pend)
@@ -1531,8 +1804,14 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
               and all(p is not None and t is not None for p, t, _c in items))
         for p, t, cat in items:
             if ok:
-                injections.setdefault(p[0], []).append((p[1], p[2], t, cat))
+                injections.setdefault(p[0], []).append([p[1], p[2], t, cat])
             _stat(cat, ok)
+
+    _verified_citations(failed, pages, blocks, aligner, ref_index, injections, allowed, result)
+    _verified_superscripts(failed, pages, blocks, aligner, ref_index, injections, allowed, result)
+    if failed and not ref_index:
+        from author_year import bind_author_year
+        bind_author_year(failed, pages, blocks, aligner, injections, result)
 
     # 应用注入：同块多区间按偏移倒序逐个拼接，互不干扰。
     # 先就地合并同目标的相邻区间（跨行链接常被拆成多个矩形，如
@@ -1542,7 +1821,7 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
     for idx, spans in injections.items():
         b = blocks[idx]
         merged: list[list] = []
-        for inj in sorted(spans):
+        for inj in sorted(spans, key=lambda x: (x[0], x[1], x[2])):
             o0, o1, target = inj[0], inj[1], inj[2]
             if merged and merged[-1][2] == target and merged[-1][1] == o0 \
                     and not target.startswith("fn:") \
@@ -1566,7 +1845,7 @@ def collect_paper_links(blocks: list, source_pdf) -> LinkResult | None:
                 continue
             if len(inj) > 5 and inj[5] is not None:
                 # 证据驱动替换（脚注剥离 / 数学段内吞引文追回）：自定义替换文本
-                # （如 "$f^{-4/3}$[^2]" / "$SIBs$[[19](#ref-19), [20](#ref-20)]"）
+                # （如 "$f^{-4/3}$[^2]" / "$SIBs$<sup>[19](#ref-19), [20](#ref-20)</sup>"）
                 content = content[:o0] + inj[5] + content[o1:]
             elif target.startswith("fn:"):
                 content = content[:o0] + "[^" + target[3:] + "]" + content[o1:]

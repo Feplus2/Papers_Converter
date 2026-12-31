@@ -45,6 +45,7 @@ _CAPTION_LABELS = {"figure_title", "table_title"}
 _PANEL_LABEL_RE = re.compile(r"^[（(]?[A-Za-z0-9]{1,2}[)）]?$")
 # 带编号的正式图注起点（"Figure 1." / "Fig. 12.4" / "FIGURE 3:"）
 _FIG_CAPTION_RE = re.compile(r"^Fig(?:ure|\.)?\s*\d", re.IGNORECASE)
+_TABLE_TITLE_RE = re.compile(r"^(?:Table|Tab\.?)\s+(?:S?\d+|[IVXLCDM]+)\b", re.IGNORECASE)
 
 # ------------------------------------------------------------------
 # 文本清洗
@@ -78,7 +79,9 @@ def normalize_math(text: str) -> str:
     3. 上下标组内数字被空格拆开："_{0. 2 5}" → "_{0.25}"。
     """
     # 起始 $ 前不能紧跟 } / 字母 / 数字 / ]（排除上一个公式收尾 $ 被误当起始）
-    text = re.sub(r"(?<![A-Za-z0-9})\]])\$ (\S(?:[^$]*\S)?) \$", r"$\1$", text)
+    # 相邻的两个行内标记 "$ ^{1,2} $ $ ^{ID} $" 中间也有空格。
+    # 边界字符不可吃掉另一个 $，否则两个行内式会被拼成带 $$ 的坏公式。
+    text = re.sub(r"(?<![A-Za-z0-9})\]$])\$ ([^\s$](?:[^$]*[^\s$])?) \$(?!\$)", r"$\1$", text)
     text = re.sub(r"\$ (?=[\^\\_({])", "$", text)
 
     def _collapse(m: re.Match) -> str:
@@ -136,6 +139,14 @@ def convert_layout_blocks(raws: list[dict], page_idx: int, images_out: Path,
     for raw in raws:
         block = _convert_one(raw, page_idx, images_out, get_image_url)
         if block is not None:
+            # Paddle 的 144 dpi 原框也用于表格原图和原页读序核对。其他来源缺坐标时不猜。
+            box = raw.get("_bbox")
+            if block["type"] in ("table", "text", "ref_text", "equation") and (
+                isinstance(box, (list, tuple)) and len(box) == 4
+                and all(type(v) in (int, float) for v in box)
+                and 0 <= box[0] < box[2] and 0 <= box[1] < box[3]
+            ):
+                block["bbox"] = list(box)
             items.append(block)
     return _bind_figure_captions(items)
 
@@ -178,7 +189,7 @@ def _convert_one(raw: dict, page_idx: int, images_out: Path,
             return None
         if label == "figure_title" and _FIG_CAPTION_RE.match(text):
             return {"type": "_fig_caption", "text": text, "page_idx": page_idx}
-        if label == "table_title":
+        if label == "table_title" or _TABLE_TITLE_RE.match(text):
             return {"type": "_table_caption", "text": text, "page_idx": page_idx}
         return {"type": "text", "text": text, "page_idx": page_idx}
 
@@ -187,6 +198,9 @@ def _convert_one(raw: dict, page_idx: int, images_out: Path,
         text = clean_text(content)
         if not text:
             return None
+        # 1.6 会把换行写成字面 \n 后紧跟英文单词。公式内的 \nu、\nRightarrow 等保持原样。
+        text = re.sub(r"\$\$[^$]*\$\$|\$[^$]*\$|(?<!\\)\\n(?=[A-Z][a-z]{3,}\b)",
+                      lambda m: m[0] if m[0].startswith("$") else " ", text)
         return {"type": "table", "table_body": text,
                 "table_caption": [], "page_idx": page_idx}
 
@@ -209,7 +223,8 @@ def _bind_figure_captions(items: list[dict]) -> list[dict]:
     （归一化为 MinerU image_caption / table_caption 语义）。
 
     启发式：
-    - 图注后紧跟连续图片段 → 绑到该段最后一张（图注在前的版式）；
+    - 连续的「图片、图注、图片、图注」中，后一组已有图注时优先绑定前图；
+      其余图注后紧跟连续图片段 → 绑到该段最后一张（图注在前的版式）；
       否则绑图注前紧邻的未绑图（图注在后的版式）。
     - 表注绑同页后一个表格块，没有则绑前一个（表注几乎总在表前）。
     - 都不满足 → 降级为普通文本块，交给下游游离图注绑回逻辑。
@@ -224,11 +239,11 @@ def _bind_figure_captions(items: list[dict]) -> list[dict]:
             while j < n and items[j]["type"] == "image":
                 target = j
                 j += 1
-            if target is None:
-                j = i - 1
-                if j >= 0 and items[j]["type"] == "image" \
-                        and not items[j].get("image_caption"):
-                    target = j
+            # 不能把第一组的图注塞给下一组，否则两组会被一起重裁，图号也整体错位。
+            if (target is None or (j < n and items[j]["type"] == "_fig_caption")) and (
+                i > 0 and items[i-1]["type"] == "image" and not items[i-1].get("image_caption")
+            ):
+                target = i-1
             if target is not None:
                 items[target].setdefault("image_caption", []).append(b["text"])
                 b["_bound"] = True

@@ -8,7 +8,9 @@ from pathlib import Path
 import yaml
 
 from content_processor import _can_merge_tables, _clean_paragraph
+from conversion_audit import AUDIT_FILE, digest
 from qc_paper import _ANCHOR_RE, _MEDIA_RE, _detached_figures, _link_issues, _missing_images
+from table_sources import check_table_math
 import config
 
 _NOISE = {"header", "footer", "page_number", "aside_text"}
@@ -76,7 +78,31 @@ def _check_references(paper: Path, body: str) -> list[str]:
     return issues
 
 
-def scan_paper(paper: Path, parsed: Path | None = None) -> list[str]:
+def _check_audit(paper: Path, review: list | None) -> list[str]:
+    path = paper / AUDIT_FILE
+    if not path.is_file():  # 兼容没有来源记录的旧产物
+        return []
+    try:
+        data = json.loads(path.read_text("utf-8"))
+        if data["version"] != 1 or not isinstance(data["review"], list):
+            raise ValueError("不支持的记录格式")
+        if data["markdown_sha256"] != digest(paper / "paper.md"):
+            return ["来源记录与 paper.md 不一致"]
+        source = data["source"]
+        if source["format"] in ("pdf", "xml") and source.get("sha256"):
+            path = paper / ("source." + source["format"])
+            if not path.is_file() or source["sha256"] != digest(path):
+                return [f"来源记录与 {path.name} 不一致"]
+        if not all(isinstance(row, dict) and isinstance(row.get("code"), str) for row in data["review"]):
+            raise ValueError("待核项缺少分类")
+        if review is not None:
+            review.extend(dict(row, paper=paper.name) for row in data["review"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return [f"{AUDIT_FILE} 无效: {exc}"]
+    return []
+
+
+def scan_paper(paper: Path, parsed: Path | None = None, *, review: list | None = None) -> list[str]:
     try:
         # read_text 会把 CRLF 自动转成 LF，检查原始字节才有意义。
         text = (paper / "paper.md").read_bytes().decode("utf-8")
@@ -117,7 +143,9 @@ def scan_paper(paper: Path, parsed: Path | None = None) -> list[str]:
     issues += _missing_images(body, paper)
     issues += _link_issues(body)
     issues += _detached_figures(body)
+    issues += check_table_math(body)
     issues += _check_references(paper, body)
+    issues += _check_audit(paper, review)
     # 磁盘目录不会出现两个同名文件，应查两个图块是否引用了同一路径。
     names = [n.casefold() for n in _MEDIA_RE.findall(body) if not n.startswith("images/inline-")]
     for name, count in Counter(names).items():
@@ -134,6 +162,8 @@ def scan_paper(paper: Path, parsed: Path | None = None) -> list[str]:
             issues.append("XML 图像或公式存在文本占位")
     # HTML 表格中的上下标是合法结构，转换为 Markdown 行内数学反而会显示源码。
     prose = re.sub(r"<table\b[^>]*>.*?</table>", "", body, flags=re.I | re.S)
+    # 出版方给出的上标引文链接不可放入数学段。
+    prose = re.sub(r"<(sup|sub)>[^<>]*\]\((?:#|https?://)[^<>]*</\1>", "", prose, flags=re.I)
     if re.search(r"<su[bp]>", prose, re.I):
         issues.append("残留 sup/sub 标签")
     if "$^{\\*}" in body:
@@ -151,6 +181,7 @@ def main(argv=None) -> int:
     parser.add_argument("output_dir", type=Path, nargs="?", default=Path("output"))
     parser.add_argument("--strict", action="store_true", help="有提示或没有论文时返回非零退出码")
     parser.add_argument("--json", action="store_true", help="输出全部检查结果为 JSON")
+    parser.add_argument("--review", action="store_true", help="同时列出来源记录中的待核项，不改变严格模式退出码")
     args = parser.parse_args(argv)
     out = args.output_dir
     if not out.is_dir():
@@ -158,9 +189,11 @@ def main(argv=None) -> int:
     parsed = config.PARSED_DIR if config.PARSED_DIR.is_dir() else None
     papers = [out] if (out / "paper.md").is_file() else sorted(
         p for p in out.iterdir() if p.name != "_staging" and (p / "paper.md").is_file())
-    issues = [(paper.name, msg) for paper in papers for msg in scan_paper(paper, parsed)]
+    review = [] if args.review else None
+    issues = [(paper.name, msg) for paper in papers for msg in scan_paper(paper, parsed, review=review)]
     if args.json:
         print(json.dumps({"papers": len(papers), "issues": issues,
+                          **({"review": review} if review is not None else {}),
                           "parsed_dir_available": bool(parsed)}, ensure_ascii=False))
     else:
         if not parsed:
@@ -170,6 +203,10 @@ def main(argv=None) -> int:
             print(f"  {k}: {v}")
         for name, msg in issues[:60]:
             print(f"    {name}: {msg}")
+        if review is not None:
+            print(f"另有待核记录 {len(review)} 条（不计作转换失败）")
+            for code, count in Counter(row["code"] for row in review).most_common():
+                print(f"  {code}: {count}")
     return int(args.strict and (not papers or bool(issues)))
 
 

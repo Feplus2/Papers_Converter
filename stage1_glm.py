@@ -22,7 +22,7 @@ from pathlib import Path
 import requests
 
 import config
-from ocr_provider import count_pages
+from ocr_provider import count_pages, request_model
 from stage1_layout import convert_layout_blocks
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,9 @@ class GlmOcrProvider:
         """
         if not config.GLM_OCR_API_KEY:
             raise RuntimeError("未配置 GLM_OCR_API_KEY，无法提交 GLM-OCR 解析")
+        model_id = request_model(self.name, model)
+        if model and model != model_id:
+            logger.warning("GLM 适配器不支持切换模型，仍使用 glm-ocr")
 
         pdf_path = Path(pdf_path)
         stem = pdf_path.stem
@@ -88,7 +91,7 @@ class GlmOcrProvider:
                     resp = requests.post(
                         url, headers=headers, timeout=config.GLM_OCR_TIMEOUT,
                         json={
-                            "model": "glm-ocr",
+                            "model": model_id,
                             "file": file_payload,
                             "start_page_id": start_page,
                             "end_page_id": end_page,

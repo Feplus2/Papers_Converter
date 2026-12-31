@@ -36,6 +36,7 @@ from pathlib import Path
 import config
 import quality_guard
 import figure_merger
+from conversion_audit import CACHE_FILE, new_audit, save_audit, tag_sources, write_cache_origin
 from metadata import extract_metadata
 from content_processor import process_content, process_xml_content
 from paper_output import dedup_slug as _dedup_slug, publish
@@ -80,6 +81,8 @@ def convert_single(
     refs_override: dict | None = None,
     source_xml: Path | None = None,
     offline: bool = False,
+    coord_inferred: bool = False,
+    defer_reference_fields: bool = False,
 ) -> Path | None:
     """
     转换单篇论文（从已解析产物目录）。
@@ -92,6 +95,7 @@ def convert_single(
         zotero_key: 可选，Zotero key（仅当来自 Zotero 时作为元数据写入）
         reporter: 可选，headless 进度报告器（stage 2/3/4 事件 + done 事件）
         coord_space: 图组并集重裁的坐标空间（随实际解析引擎）
+        coord_inferred: 旧缓存按坐标范围推测时标记来源，优先采用校验过的缓存记录
         emit_finish: 是否在收尾时发 done 事件。完整性闸期间多次重跑只允许
             定案后发一次 done，中间重试传 False（字段暂存到
             reporter.pending_finish_fields，由 convert_pdf 统一发）
@@ -104,6 +108,7 @@ def convert_single(
             None 时 PDF 路径行为不变
         refs_override: XML 管线专用——<ref-list> 结构化 references payload，
             代替文本切分+LLM 重建（PDF 路径 None 走原逻辑）
+        defer_reference_fields: PDF 候选只生成规则条目，选稿后再调用模型补全字段
 
     Returns:
         paper.md 路径，失败返回 None
@@ -134,6 +139,13 @@ def convert_single(
             from ocr_provider import count_pages
             _check_page_limit(count_pages(str(source_pdf)))
 
+    inferred = coord_space is None or coord_inferred
+    audit, space = new_audit(
+        source_xml or source_pdf, cl_files[0],
+        None if source_xml else coord_space or _coord_space(content_list), inferred=inferred)
+    if audit["source"]["coordinate_source"] == "cache":
+        coord_space = space
+    content_list = tag_sources(content_list)
     logger.info(f"  加载 {len(content_list)} 个内容块")
 
     # Stage 2: 元数据提取（Zotero/CSL-JSON 权威元数据优先，LLM 只补 abstract；
@@ -163,13 +175,19 @@ def convert_single(
     else:
         if source_pdf:
             try:
+                from pdf_order import restore_source_order
+                content_list = restore_source_order(content_list, source_pdf, space, audit)
+            except Exception as exc:
+                audit["review"].append({"code": "page.order_unavailable"})
+                logger.warning(f"  原页读序核对失败（沿用 OCR 顺序）: {exc}")
+            try:
                 content_list = figure_merger.align_captions(
                     content_list, source_pdf, coord_space or _coord_space(content_list))
             except Exception as exc:
                 logger.warning(f"  原页图注对齐失败（沿用 OCR 文本）: {exc}")
         blocks = process_content(content_list, str(images_dir),
                                  use_llm=use_llm, title=metadata.get("title", ""),
-                                 doi=(zotero_meta or {}).get("doi", ""))
+                                 doi=(zotero_meta or {}).get("doi", ""), audit=audit)
     logger.info(f"  处理后 {len(blocks)} 个块")
     if not any(b.kind not in ("page_anchor", "heading") for b in blocks):
         logger.error(f"  清洗后无正文内容: {parsed_dir}")
@@ -225,11 +243,12 @@ def convert_single(
                               if r.get("n") is not None]
         else:
             from reference_parser import references_payload, structure_references
-            blocks, entries = structure_references(blocks, source_pdf=source_pdf)
+            blocks, entries = structure_references(blocks, source_pdf=source_pdf, audit=audit)
             ref_entry_nums = [e["n"] for e in entries if e["n"] is not None]
             if config.REFS_JSON:
-                refs_payload = references_payload(entries, use_llm=use_llm)
+                refs_payload = references_payload(entries, use_llm=use_llm and not defer_reference_fields)
     except Exception as e:
+        audit["review"].append({"code": "reference.parse_failed"})
         logger.warning(f"  参考文献结构化失败（不影响转换）: {e}")
 
     # P1 原生链接保留：从源 PDF 提取 link annotations 注入块内容，
@@ -237,16 +256,17 @@ def convert_single(
     if keep_links is None:
         keep_links = config.PDF_LINKS
     link_anchors = None
+    link_res = None
+    if not source_xml:
+        audit["links"] = {"source": "pdf" if source_pdf else "none", "enabled": bool(keep_links)}
     if keep_links and source_pdf:
         try:
             from link_extractor import collect_paper_links
-            link_res = collect_paper_links(blocks, Path(source_pdf))
+            link_res = collect_paper_links(blocks, Path(source_pdf), ref_numbers=ref_entry_nums)
             if link_res is not None:
                 link_anchors = link_res.anchors
-                logger.info(
-                    f"  原生链接: 注入 {link_res.injected} 条，放弃 {link_res.dropped} 条"
-                    f"（锚点 {len(link_anchors)} 个）明细 {link_res.stats}")
         except Exception as e:
+            audit["review"].append({"code": "links.extraction_failed"})
             logger.warning(f"  原生链接提取失败（保持无链接输出）: {e}")
 
     t4 = time.time()
@@ -257,11 +277,18 @@ def convert_single(
     if ref_entry_nums:
         link_anchors = (link_anchors or set()) | {f"ref-{n}" for n in ref_entry_nums}
     if source_xml is not None:
-        # XML 管线：图/表锚点随正文 xref 链接一并发射（block_anchor_id 与注入器
-        # 共用口径：图注 "Figure N" → fig-N、表注 → tab-N），renderer 只发集合内的
+        # XML 中 ID 是关系的来源。按实际进入 IR 的目标发射，不能再从显示数字猜目标。
         from link_extractor import block_anchor_id
         link_anchors = {aid for b in blocks if (aid := block_anchor_id(b))
-                        and aid.startswith(("fig-", "tab-", "ref-"))}
+                        and (getattr(b, "xml_anchor", None) or aid.startswith(("fig-", "tab-", "ref-")))}
+        relations = parsed_dir / "xml_links.json"
+        if relations.is_file():
+            report = json.loads(relations.read_text("utf-8"))
+            audit["review"].extend(report.pop("review"))
+            audit["links"] = report
+            for entry in report.get("bindings", []):
+                if entry["location"] == "table" and entry["target"] in link_anchors:
+                    entry["target"] = "table-" + entry["target"]
         # 无相应目标的 xref 保留显示文字，不发死链（含无 ref-list 的 XML）。
         def _known_target(m):
             return m[0] if m[2] in link_anchors else m[1]
@@ -278,7 +305,17 @@ def convert_single(
             blocks=blocks, metadata=metadata, output_dir=Path(scratch), slug="paper",
             source_pdf=source_pdf, source_xml=source_xml, link_anchors=link_anchors,
             images_source_dir=images_dir if images_dir.exists() else None,
+            coord_space=space, audit=audit, native_links=link_res,
         )
+        if link_res is not None:
+            # HTML 表格引文需要先取得已核对的原表区域，至此才有最终结果。
+            audit["links"].update(link_res.verification, by_type=link_res.stats)
+            internal = link_res.verification.get("internal_rectangles", 0)
+            if internal and not link_res.anchors and not link_res.stats.get("fn", [0])[0]:
+                audit["review"].append({"code": "links.no_internal_target", "rectangles": internal})
+            logger.info(
+                f"  原生链接: 注入 {link_res.injected} 条，放弃 {link_res.dropped} 条"
+                f"（锚点 {len(link_res.anchors)} 个）明细 {link_res.stats}")
         if source_xml:
             from stage1_xml import save_media_index
             save_media_index(parsed_dir, draft.parent, blocks)
@@ -289,6 +326,7 @@ def convert_single(
                 f"  references.json: {refs_payload['count']} 条"
                 f"（source={refs_payload['source']}，"
                 f"doi {sum(1 for r in refs_payload['references'] if r.get('doi'))} 条）")
+        save_audit(draft, blocks, audit)
         publish(draft.parent, output_dir / slug)
 
     paper_md = output_dir / slug / "paper.md"
@@ -401,7 +439,7 @@ def _save_cache(raw: Path, staging_dir: Path) -> None:
     """只替换所选引擎的缓存，保留原有长文件名别名和其他附加文件。"""
     if raw == staging_dir:
         return
-    names = {"images"}
+    names = {"images", CACHE_FILE}
     for folder in (raw, staging_dir):
         for result in folder.glob("*_content_list.json"):
             names.add(result.name)
@@ -430,8 +468,8 @@ def _coord_space(content_list: list) -> str | None:
     max_v = 0.0
     for b in content_list:
         bb = b.get("bbox")
-        if bb:
-            max_v = max(max_v, *(float(v) for v in bb))
+        if isinstance(bb, (list, tuple)) and len(bb) == 4 and all(type(v) in (int, float) for v in bb):
+            max_v = max(max_v, *bb)
     if max_v > 1001:
         return "paddleocr"
     if max_v > 0:
@@ -500,7 +538,7 @@ def convert_pdf(
     pipeline → 仍不完整则交付但 done 事件打标 "incomplete": true 并附
     "qc_warnings"（与 "degenerate": true 同通道），done 全程只发一次。
     """
-    from ocr_provider import count_pages, get_provider
+    from ocr_provider import count_pages, get_provider, request_model
 
     pdf_path = Path(pdf_path)
     if not pdf_path.is_file():
@@ -534,8 +572,7 @@ def convert_pdf(
         submitted = Counter()
 
         def model_key(name, opts):
-            default = config.MINERU_MODEL if name == "mineru" else None
-            return name, (opts or {}).get("model") or default
+            return name, request_model(name, (opts or {}).get("model"))
 
         def parse(provider, opts):
             # 隔离每次解析，换引擎失败、空响应都不应污染上一份缓存。
@@ -547,6 +584,8 @@ def convert_pdf(
             cl = next(raw.glob("*_content_list.json"), None)
             if cl is None or not json.loads(cl.read_text("utf-8")):
                 raise ValueError(f"{provider.name} 未返回有效解析结果")
+            model = model_key(provider.name, opts)[1]
+            write_cache_origin(raw, pdf_path, cl, provider.name, model, ocr)
             return raw
 
         def render(raw: Path, coord_space: str) -> _Candidate | None:
@@ -556,7 +595,8 @@ def convert_pdf(
                 raw, Path(tempfile.mkdtemp(prefix="p", dir=work)),
                 use_llm=use_llm, source_pdf=pdf_path, zotero_key=zotero_key,
                 reporter=reporter, coord_space=coord_space, emit_finish=False,
-                keep_links=keep_links, offline=offline)
+                keep_links=keep_links, offline=offline, coord_inferred=cache_only,
+                defer_reference_fields=True)
             if not md:
                 return None
             fields = dict(reporter.pending_finish_fields or {}) if reporter else {}
@@ -617,6 +657,13 @@ def convert_pdf(
             front = best.md.read_text("utf-8").split("\n---\n", 1)[0]
             meta["title"] = yaml.safe_load(front).get("title", "")
         slug = _dedup_slug(best.md.parent.name, meta, output_dir, pdf_path)
+        # 字段不影响候选评分。仅对选中稿的净条目补全，始终在隔离草稿内完成。
+        if (use_llm and not offline and config.REFS_JSON and config.DEEPSEEK_API_KEY
+                and (best.md.parent / "references.json").is_file()):
+            if reporter:
+                reporter.update_stage(4, "渲染装订", "正在补全最终稿的参考文献字段...")
+            from reference_parser import enrich_selected_references
+            enrich_selected_references(best.md.parent)
         publish(best.md.parent, output_dir / slug)
         paper_md = output_dir / slug / "paper.md"
         try:
@@ -808,12 +855,13 @@ def main(argv=None) -> int:
         default=None,
         help="Stage 1 解析引擎，直接转换缓存目录时指定其坐标空间以启用图组重裁"
              "（默认取 .env 的 OCR_PROVIDER；内置 mineru / "
-             "paddleocr，glm 已下线——代码保留，不推荐）",
+             "paddleocr，glm 仅保留命令行适配器，不在自动兜底链中）",
     )
     parser.add_argument(
         "--model",
         default=None,
-        help="传给解析引擎的后端/模型名（如 MinerU 的 vlm / pipeline，用于后端 A/B）",
+        help="云端请求标识，如 MinerU 的 vlm / pipeline 或 PaddleOCR-VL-1.8。"
+             "GLM 固定使用 glm-ocr。复用缓存时不会切换模型。",
     )
     parser.add_argument(
         "--reparse",

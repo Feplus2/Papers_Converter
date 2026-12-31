@@ -353,7 +353,7 @@ class TestXmlIntegrity(unittest.TestCase):
 
     def test_pmc_end_to_end_all_references_and_link_destinations(self):
         for filename, count, images, links in [
-            ("PMC10955900.xml", 34, 9, 103), ("PMC11209695.xml", 26, 12, 41),
+            ("PMC10955900.xml", 34, 9, 104), ("PMC11209695.xml", 26, 12, 44),
         ]:
             with self.subTest(filename=filename):
                 path = self.convert(FIXTURES / filename)
@@ -365,6 +365,14 @@ class TestXmlIntegrity(unittest.TestCase):
                 anchors = re.findall(r'<a id="([^"]+)"></a>', text)
                 targets = re.findall(r"\]\(#([^)]+)\)", text)
                 self.assertEqual(len(targets), links)
+                if filename == "PMC10955900.xml":
+                    self.assertRegex(text, r"Fig\. 6 Heatmaps[^\n]*\]\(#fig-5\)")
+                    self.assertEqual(sum(t.startswith("ref-") for t in targets), 53)
+                else:
+                    self.assertEqual([t for t in targets if t.startswith("eq-")],
+                                     ["eq-5", "eq-6", "eq-6"])
+                    self.assertEqual(sum(t.startswith("ref-") for t in targets), 24)
+                    self.assertIn("<sup>[1](#ref-1)</sup>", text)
                 self.assertEqual(len(anchors), len(set(anchors)))
                 self.assertFalse(set(targets) - set(anchors))
                 self.assertEqual(sum(a.startswith("fig-") for a in anchors), images)

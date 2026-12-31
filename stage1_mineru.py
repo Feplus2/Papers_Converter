@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 import config
-from ocr_provider import count_pages
+from ocr_provider import count_pages, request_model
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,7 @@ class MinerUProvider:
 
         from mineru import MinerU  # 延迟导入：仅真正解析时才需要 SDK
 
-        model = model or config.MINERU_MODEL
+        model = request_model(self.name, model)
         pdf_path = Path(pdf_path)
         stem = pdf_path.stem
         work_dir = Path(work_dir)

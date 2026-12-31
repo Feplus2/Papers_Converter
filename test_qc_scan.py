@@ -47,6 +47,24 @@ class TestScanner(unittest.TestCase):
             self.assertEqual(main([str(self.paper.parent)]), 0)
             self.assertEqual(main([str(self.paper), "--strict"]), 1)
 
+    def test_review_records_exclude_stale_evidence_and_do_not_fail_strict(self):
+        from conversion_audit import AUDIT_FILE, digest
+        pdf = self.paper / "source.pdf"
+        pdf.write_bytes(b"original")
+        data = {"version": 1, "markdown_sha256": digest(self.md),
+                "source": {"format": "pdf", "sha256": digest(pdf)},
+                "review": [{"code": "paragraph.order", "page": 1}]}
+        (self.paper / AUDIT_FILE).write_text(json.dumps(data), "utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(main([str(self.paper), "--strict", "--json", "--review"]), 0)
+        self.assertEqual(json.loads(buf.getvalue())["review"], [dict(data["review"][0], paper="article")])
+        pdf.write_bytes(b"incorrect")
+        self.assertIn("source.pdf", scan_paper(self.paper)[0])
+        self.md.write_bytes((self.good + "Changed").encode())
+        rows = []
+        self.assertIn("paper.md", scan_paper(self.paper, review=rows)[0])
+        self.assertEqual(rows, [])
+
     def test_reference_gap_and_restarted_numbering(self):
         (self.paper / "references.json").write_text(json.dumps({
             "count": 6, "references": [{"n": n} for n in [1, 2, 4, 5, 6, 1]]}), "utf-8")

@@ -23,6 +23,7 @@ from pathlib import Path
 import requests
 
 import config
+from ocr_provider import request_model
 from stage1_layout import convert_layout_blocks
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,7 @@ class PaddleOcrProvider:
         images_out.mkdir(parents=True, exist_ok=True)
 
         headers = {"Authorization": f"bearer {config.PADDLEOCR_TOKEN}"}
-        model = model or config.PADDLEOCR_MODEL
+        model = request_model(self.name, model)
         _report = progress or (lambda *a, **kw: None)
 
         logger.info(f"Stage 1: PaddleOCR({model}) 解析 '{pdf_path.name}'")
@@ -183,6 +184,7 @@ _SUP_RUN_RE = re.compile("[" + "".join(_SUP_MAP) + "]+")
 _MATH_SPAN_SPLIT_RE = re.compile(r"(\$\$[^$]*\$\$|\$[^$]*\$)")
 # Unicode 无下标点：下标小数被拆成 "$_{0}$.$_{25}$" → 合并为 "$_{0.25}$"
 _SCRIPT_DOT_MERGE_RE = re.compile(r"\$([_^])\{([^{}]*)\}\$\.\$([_^])\{([^{}]*)\}\$")
+_PAIRED_SCRIPTS_RE = re.compile(r"\$([_^])(\{[^{}$]+\})\$\$([_^])(\{[^{}$]+\})\$")
 
 
 def _convert_scripts(text: str) -> str:
@@ -195,7 +197,9 @@ def _convert_scripts(text: str) -> str:
             lambda m: (f"${m.group(1)}{{{m.group(2)}.{m.group(4)}}}$"
                        if m.group(1) == m.group(3) else m.group(0)), text)
         if merged == text:
-            return text
+            # 连续的 Unicode 下标和上标共用一个公式，避免中间的 $$ 被当成显示公式。
+            return _PAIRED_SCRIPTS_RE.sub(
+                lambda m: ("$" + m[1] + m[2] + m[3] + m[4] + "$") if m[1] != m[3] else m[0], text)
         text = merged
 
 
@@ -221,7 +225,13 @@ _PSEUDO_MATH_RE = re.compile(
 
 
 def _wrap_pseudo_math(s: str) -> str:
-    return _PSEUDO_MATH_RE.sub(r"$\1$", s)
+    def wrap(m):
+        # 表内分组名 MICE_ML、MICE_syn 的下划线是原文。按 LaTeX 处理会只把
+        # 后缀首字母排成下标，读者也无法逐字检索整个标识符。
+        if re.fullmatch(r"[A-Z]{3,}_[A-Za-z]{2,}", m[1]):
+            return m[1]
+        return "$" + m[1] + "$"
+    return _PSEUDO_MATH_RE.sub(wrap, s)
 
 
 def _unicode_scripts_to_latex(block: dict) -> None:

@@ -137,9 +137,23 @@ def _rule_extract(early_blocks: list[dict], full_list: list[dict]) -> dict:
     meta = {}
 
     # --- Title: 第一个 text_level=1 的块 ---
-    for block in early_blocks:
+    # 从中间截取的页面常把第一个章节当成题名，继而按这个假题名删除前面的
+    # 图和段落。已有长正文且第一个标题明确是章节时，不据此推测题名、作者或摘要。
+    # 外部提供的题名仍由 extract_metadata 独立采信。
+    excerpt = False
+    for i, block in enumerate(early_blocks):
         if block.get("text_level") == 1 and block["type"] == "text":
             text = block["text"].strip()
+            if (re.match(r"^\d{1,2}(?:\.\d{1,2})*(?:\.(?!\d)|\s+)", text)
+                    or text.lower().rstrip(".:") in {
+                        "methods", "materials and methods", "introduction", "results",
+                        "discussion", "results and discussion", "conclusions", "experimental"
+                    }):
+                prior = early_blocks[:i]
+                if (sum(len(b["text"]) for b in prior if b["type"] == "text" and not b.get("text_level")) >= 400
+                        and not any(b["type"] == "ref_text" for b in prior)):
+                    excerpt = True
+                    break
             # 跳过太短或明显不是标题的
             if len(text) > 10 and not text.startswith("http"):
                 meta["title"] = text
@@ -182,7 +196,7 @@ def _rule_extract(early_blocks: list[dict], full_list: list[dict]) -> dict:
 
     # 模式3: 无显式 Abstract 标记的论文（Nature/Wiley 风格）
     # 摘要 = 标题与第一个章节标题之间的第一个长段落
-    if not meta.get("abstract"):
+    if not meta.get("abstract") and not excerpt:
         fb = _fallback_abstract(early_blocks)
         if fb:
             meta["abstract"] = fb
@@ -248,6 +262,8 @@ def _rule_extract(early_blocks: list[dict], full_list: list[dict]) -> dict:
     # 查找标题后紧跟的作者行
     title_found = False
     for block in early_blocks:
+        if excerpt:
+            break
         if block.get("text_level") == 1:
             title_found = True
             continue

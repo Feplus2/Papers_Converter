@@ -69,6 +69,9 @@ MAX_PAPER_PAGES = int(_env("MAX_PAPER_PAGES", "200"))
 # 图组并集重裁（figure_merger）：布局检测把一张 Figure 拆碎时，同页相邻分图按 bbox 并集重裁
 FIGURE_MERGE = _env_bool("FIGURE_MERGE", True)
 
+# 原表随图片目录离线携带。关闭只影响原页预览，不会关闭表格文字和质检。
+TABLE_SOURCES = _env_bool("TABLE_SOURCES", True)
+
 # 只控制 references.json 文件，正文参考文献切分和 #ref-N 锚点始终保留。
 REFS_JSON = _env_bool("REFS_JSON", True)
 

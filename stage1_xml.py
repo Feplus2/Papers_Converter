@@ -33,6 +33,9 @@ import re
 import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from copy import deepcopy
+
+from xml_links import EXTERNAL, INTERNAL, Relations
 
 logger = logging.getLogger(__name__)
 
@@ -161,28 +164,8 @@ def _inline_any(el: ET.Element, walker: "_Walker") -> str:
     if tag == "sup":
         inner = _inline_text(el, walker).strip()
         return f"<sup>{inner}</sup>" if inner else ""
-    if tag == "xref":
-        # PMC 有同一目标重复嵌套的 xref（Figure <xref>1</xref>），
-        # 标签只取显示文字，避免生成 Markdown 链接套链接。
-        t = _normalize_ws("".join(el.itertext()))
-        rt = el.get("ref-type")
-        if rt == "bibr":
-            if re.fullmatch(r"\d+[\w,;\s–—-]*", t or ""):
-                t = f"[{t}]"
-            # 引文转跳重建（PDF 路径 link_extractor 同款格式）：[N] → [N](#ref-N)，
-            # 多值逐个链接（"[2]–[3]" → [2](#ref-2)–[3](#ref-3)）；锚点由 refs 条目号发射
-            t = re.sub(r"\[(\d+)([a-z]?)\]", lambda m: f"[{m.group(1)}{m.group(2)}](#ref-{m.group(1)})", t)
-            return t
-        if rt == "fig" or rt == "table" or rt == "scheme":
-            # 图/表转跳重建：编号取 rid 数字（SN rid 形如 Fig3）或文本本身；
-            # 锚点 fig-N/tab-N 由图注编号发射（renderer 按锚点集发射）
-            # 出版社 ID 可含文章号、年份等数字；优先使用显示标签。
-            m = re.search(r"(\d+(?:\.\d+)*)", t) or re.fullmatch(
-                r"[a-zA-Z_-]*(\d+)", el.get("rid") or "")
-            if m:
-                kind = "tab" if rt == "table" else "fig"
-                return f"[{t}](#{kind}-{m.group(1)})"
-        return t
+    if tag in INTERNAL or tag in EXTERNAL:
+        return walker.relations.defer(el, _href_of(el))
     if tag == "break":
         return " "
     if tag in ("inline-graphic", "graphic"):
@@ -427,23 +410,34 @@ def _elsevier_meta(root: ET.Element) -> dict:
 # 正文游走 → content_list
 # ============================================================
 
-def _caption_text(el: ET.Element | None) -> str:
+def _caption_text(el, walker) -> str:
     if el is None:
         return ""
-    paras = [_normalize_ws("".join(p.itertext())) for p in el if p.tag in ("title", "p", "para")]
-    paras = [p for p in paras if p]
-    if paras:
-        return " ".join(paras)
-    return _normalize_ws("".join(el.itertext()))
+    paras = [_normalize_ws(_inline_text(p, walker)) for p in el if p.tag in ("title", "p", "para")]
+    return " ".join(p for p in paras if p) if any(paras) else _normalize_ws(_inline_text(el, walker))
 
 
-def _table_html(table_el: ET.Element) -> str:
-    """XHTML 表 → HTML 字符串（localname 序列化；colspan/rowspan 原样保留）。"""
-    el = table_el
-    el = _strip_ns(el)
-    html = ET.tostring(el, encoding="unicode")
-    # ET 输出自闭合与实体形态可被 CommonMark/浏览器接受，直接透传
-    return html.strip()
+def _table_html(table_el, walker) -> str:
+    """保留 rowspan / colspan；HTML 表内需生成行内 HTML，不能放 Markdown 链接。"""
+    el = deepcopy(table_el)
+    el.tail = None
+
+    def visit(node):
+        prev = None
+        for child in list(node):
+            if child.tag in INTERNAL | EXTERNAL | {"inline-formula", "math"}:
+                text = _inline_any(child, walker) + (child.tail or "")
+                if prev is None:
+                    node.text = (node.text or "") + text
+                else:
+                    prev.tail = (prev.tail or "") + text
+                node.remove(child)
+            else:
+                visit(child)
+                prev = child
+
+    visit(el)
+    return re.sub(r"\s*\n\s*", " ", ET.tostring(el, encoding="unicode", method="html")).strip()
 
 
 def _fetch_sn_media(href: str, doi: str, images_dir: Path) -> Path | None:
@@ -518,7 +512,8 @@ def save_media_index(staging: Path, paper: Path, blocks: list) -> None:
 
 
 class _Walker:
-    def __init__(self, base_dir: Path, doi: str = "", media_dir: Path | None = None):
+    def __init__(self, root, base_dir: Path, doi: str = "", media_dir: Path | None = None):
+        self.relations = Relations(root)
         self.base_dir = base_dir
         self.doi = doi
         self.media_dir = media_dir  # staging images/（SN 远端媒体落点）
@@ -547,16 +542,23 @@ class _Walker:
         hrefs = [href for el in elements if (href := _href_of(el))]
         return next((h for h in hrefs if self.resolve(h)), hrefs[0] if hrefs else "")
 
-    def heading(self, text: str, level: int):
+    def emit_target(self, el, kind, emit, *args):
+        before = len(self.blocks)
+        emit(*args)
+        if len(self.blocks) > before:
+            self.relations.register(el, self.blocks[before], kind)
+
+    def heading(self, text: str, level: int, target=None):
         if text:
             self.blocks.append({"type": "text", "text_level": max(1, min(level, 6)),
                                 "text": text, "page_idx": 0})
 
-    def para(self, text: str, anchor: str | None = None):
+            if target is not None:
+                self.relations.register(target, self.blocks[-1], "sec")
+
+    def para(self, text: str):
         if text:
             self.blocks.append({"type": "text", "text": text, "page_idx": 0})
-            if anchor:
-                self.blocks[-1]["xml_anchor"] = anchor
 
     def formula(self, df_el: ET.Element):
         """disp-formula / ce:formula → 公式块。tex-math > MathML > 本地图 > 占位文本。"""
@@ -598,7 +600,7 @@ class _Walker:
             if tag2 in ("disp-formula", "formula") and not (
                     tag2 == "formula" and child.get("type") == "inline"):
                 flush()
-                self.formula(child)
+                self.emit_target(child, "eq", self.formula, child)
             elif tag2 == "fig":
                 # SN 常把 fig 嵌在段落里：拆块走 figure 通道（行内通道只吐占位文本）
                 flush()
@@ -626,31 +628,42 @@ class _Walker:
         """
         label = next(fn_el.iter("label"), None)
         label_t = _normalize_ws("".join(label.itertext())) if label is not None else ""
-        paras = [_normalize_ws("".join(p.itertext())) for p in fn_el.iter("p")]
+        paras = [_normalize_ws(_inline_text(p, self)) for p in fn_el.iter("p")]
         text = " ".join(x for x in ([label_t] if label_t else []) + [t for t in paras if t])
         if text:
             self.blocks.append({"type": "page_footnote", "text": text, "page_idx": 0})
+            self.relations.register(fn_el, self.blocks[-1], "fn")
 
     def fig_element(self, fig_el: ET.Element):
         """JATS <fig>（sec 级或段落内嵌两路入口）：label+caption → figure()。"""
-        cap = _caption_text(next(fig_el.iter("caption"), None))
+        cap = _caption_text(next(fig_el.iter("caption"), None), self)
         label = next(fig_el.iter("label"), None)
         label_t = _normalize_ws("".join(label.itertext())) if label is not None else ""
         cap_full = f"{label_t} {cap}".strip() if label_t else cap
         # Europe PMC 每图 jpg+gif 两种格式，优先选一个本地存在的版本。
-        self.figure(self.preferred_graphic(fig_el.iter("graphic")), cap_full)
+        graphics = (e for tag in ("link", "inter-ref", "graphic") for e in fig_el.iter(tag))
+        self.emit_target(fig_el, "fig", self.figure, self.preferred_graphic(graphics), cap_full)
 
     def table_wrap_element(self, wrap_el: ET.Element):
         """JATS <table-wrap>：caption + HTML 表 / graphic 表。"""
-        cap = _caption_text(next(wrap_el.iter("caption"), None))
+        cap = _caption_text(next(wrap_el.iter("caption"), None), self)
         label = next(wrap_el.iter("label"), None)
         label_t = _normalize_ws("".join(label.itertext())) if label is not None else ""
         cap_full = f"{label_t} {cap}".strip() if label_t else cap
-        tbl = next(wrap_el.iter("table"), None)
+        tbl = (wrap_el.find("table") if wrap_el.tag == "table" else next(wrap_el.iter("table"), None))
+        if tbl is None and wrap_el.tag == "table":
+            tbl = wrap_el
         if tbl is not None:
-            self.table(tbl, cap_full)
+            self.emit_target(wrap_el, "tab", self.table, tbl, cap_full)
+            # 同一 table-wrap 的并列原图才可作为原表。单元格图、脚注图不能充当全表。
+            href = self.preferred_graphic(wrap_el.findall("graphic") +
+                                          wrap_el.findall("alternatives/graphic"))
+            original = self.resolve(href) if href else None
+            if original and original.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+                self.blocks[-1]["xml_table_image"] = self.register(original, href, inline=True)
         else:
-            self.figure(self.preferred_graphic(wrap_el.iter("graphic")), cap_full, kind="table")
+            self.emit_target(wrap_el, "tab", self.figure,
+                             self.preferred_graphic(wrap_el.iter("graphic")), cap_full, "table")
         for foot in wrap_el.findall("table-wrap-foot"):
             for child in foot:
                 if child.tag == "fn":
@@ -669,10 +682,7 @@ class _Walker:
             # 图不可得：图注文本降级为段落（零文本丢失），计退化数
             self.degraded_figures += 1
             if caption:
-                m = re.match(r"^(?:Fig(?:ure)?\.?|Scheme|Table)\s*(\d+(?:\.\d+)*)",
-                             caption, re.I)
-                prefix = "tab" if kind == "table" else "fig"
-                self.para(caption, f"{prefix}-{m[1]}" if m else None)
+                self.para(caption)
             return
         name = self.register(local, href)
         blk = {"type": kind, "img_path": f"images/{name}", "page_idx": 0}
@@ -681,7 +691,7 @@ class _Walker:
         self.blocks.append(blk)
 
     def table(self, table_el: ET.Element, caption: str):
-        body = _table_html(table_el)
+        body = _table_html(table_el, self)
         if not body:
             return
         blk = {"type": "table", "table_body": body, "page_idx": 0}
@@ -698,13 +708,13 @@ def _walk_jats_sec(sec: ET.Element, w: _Walker, depth: int):
         tag = _localname(child.tag)
         if tag == "title" or tag == "section-title":
             if not bibliography:
-                w.heading(_normalize_ws("".join(child.itertext())), depth)
+                w.heading(_normalize_ws(_inline_text(child, w)), depth, sec)
         elif tag == "sec":
             _walk_jats_sec(child, w, depth + 1)
         elif tag == "p":
             w.paragraph(child)
         elif tag == "disp-formula":
-            w.formula(child)
+            w.emit_target(child, "eq", w.formula, child)
         elif tag == "fig":
             w.fig_element(child)
         elif tag == "table-wrap":
@@ -734,29 +744,15 @@ def _walk_elsevier(root: ET.Element, w: _Walker):
             if tag == "section":
                 walk_sec(child, depth + 1)
             elif tag == "section-title":
-                w.heading(_normalize_ws("".join(child.itertext())), depth)
+                w.heading(_normalize_ws(_inline_text(child, w)), depth, sec)
             elif tag == "para":
                 w.paragraph(child)
             elif tag == "formula":
-                label_el = next((c for c in child if _localname(c.tag) == "label"), None)
-                label = _normalize_ws("".join(label_el.itertext())) if label_el is not None else ""
-                latex = _formula_latex(child)
-                if latex:
-                    w.equation(latex, label)
-                else:
-                    w.degraded_formulas += 1
-                    w.para(f"[公式 {label}]".strip())
+                w.emit_target(child, "eq", w.formula, child)
             elif tag == "figure":
-                cap = _caption_text(next((c for c in child if _localname(c.tag) == "caption"), None))
-                label = next((c for c in child if _localname(c.tag) == "label"), None)
-                label_t = _normalize_ws("".join(label.itertext())) if label is not None else ""
-                cap_full = f"{label_t} {cap}".strip() if label_t else cap
-                graphics = (e for tag in ("link", "inter-ref", "graphic") for e in child.iter(tag))
-                w.figure(w.preferred_graphic(graphics), cap_full)
+                w.fig_element(child)
             elif tag == "table":
-                cap = _caption_text(next((c for c in child if _localname(c.tag) == "caption"), None))
-                inner = child.find("table")
-                w.table(inner if inner is not None else child, cap)
+                w.table_wrap_element(child)
 
     walk_sec(sections, 0)  # <sections> 是容器，第一个 <section> 才是一级章节。
 
@@ -802,16 +798,16 @@ def _citation_raw(elem_cit: ET.Element) -> str:
     return " ".join(parts)
 
 
-def _ref_payload_jats(root: ET.Element) -> dict | None:
+def _ref_payload_jats(root: ET.Element, bindings) -> dict | None:
     from reference_parser import extract_doi
     # 多个并列 ref-list 都要保留，嵌套列表的 ref 不重复遍历。
     ref_nodes = [ref for group in root.iter("ref-list") for ref in group.findall("ref")]
     refs = []
-    for i, ref in enumerate(ref_nodes, 1):
+    for ref in ref_nodes:
         label = next((c for c in ref if _localname(c.tag) == "label"), None)
         label_t = _normalize_ws("".join(label.itertext())) if label is not None else ""
         marker = re.fullmatch(r"[\[(]?(\d{1,4})[\]).]?", label_t)
-        n = int(marker[1]) if marker else i
+        n = int(marker[1]) if marker else None
         # raw 与结构化提取共用：SN 现行 ref 用 mixed-citation，内部结构与 element-citation
         # 同构（person-group/pub-id/source/year）——纳入 elem_cit 候选，raw 走 _citation_raw
         # 重组（itertext 拍平会把姓名粘成 "GoelGSharmaM"，2026-08-27 Carbon Neutrality 实测）
@@ -829,7 +825,9 @@ def _ref_payload_jats(root: ET.Element) -> dict | None:
             raw = ""
         if not raw:
             continue
-        item = {"n": n, "raw": f"[{n}] {raw}"}
+        prefix = f"[{n}]" if n is not None else label_t
+        item = {"n": n, "raw": f"{prefix} {raw}".strip()}
+        bindings.append((ref, item))
         if elem_cit is not None:
             # 注意：ElementTree 无子节点的 Element 是假值，元素查找一律显式 None 判断，禁用 or 链
             t = next(elem_cit.iter("article-title"), None)
@@ -877,23 +875,24 @@ def _ref_payload_jats(root: ET.Element) -> dict | None:
     return {"version": 1, "source": "xml", "count": len(refs), "references": refs}
 
 
-def _ref_payload_elsevier(root: ET.Element) -> dict | None:
+def _ref_payload_elsevier(root: ET.Element, bindings) -> dict | None:
     from reference_parser import extract_doi
-    bib = next((e for e in root.iter("bibliography")), None)
-    if bib is None:
-        return None
     refs = []
-    for i, ref in enumerate(bib.iter("bib-reference"), 1):
+    for ref in root.iter("bib-reference"):
         label = next((c for c in ref if _localname(c.tag) == "label"), None)
         label_t = _normalize_ws("".join(label.itertext())) if label is not None else ""
-        n = int(label_t) if label_t.isdigit() else i
+        marker = re.fullmatch(r"[\[(]?(\d{1,4})[\]).]?", label_t)
+        n = int(marker[1]) if marker else None
         textref = next(ref.iter("textref"), None)
         raw = _normalize_ws("".join(textref.itertext())) if textref is not None else \
             _normalize_ws("".join(ref.itertext()))
-        raw = raw.removeprefix(label_t).strip() if label_t and raw.startswith(label_t) else raw
+        if textref is None and label_t:
+            raw = raw.removeprefix(label_t).strip()
         if not raw:
             continue
-        item = {"n": n, "raw": f"[{n}] {raw}"}
+        prefix = f"[{n}]" if n is not None else label_t
+        item = {"n": n, "raw": f"{prefix} {raw}".strip()}
+        bindings.append((ref, item))
         doi = extract_doi(raw)
         if doi:
             item["doi"] = doi
@@ -927,7 +926,7 @@ def parse(xml_path, staging_dir, progress=None, *, source_dir: Path | None = Non
     images_dir = staging_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
     # 长文件名时 xml_path 是缩短的 staging 别名，图像仍相对原 XML 解析。
-    walker = _Walker(source_dir or xml_path.parent, doi=meta.get("doi", ""),
+    walker = _Walker(root, source_dir or xml_path.parent, doi=meta.get("doi", ""),
                      media_dir=images_dir if allow_remote else None)
     walker.saved_media = _source_media(xml_path, walker.base_dir)
     if flavor == "jats":
@@ -950,12 +949,16 @@ def parse(xml_path, staging_dir, progress=None, *, source_dir: Path | None = Non
     else:
         _walk_elsevier(root, walker)
 
-    refs_payload = _ref_payload_jats(root) if flavor == "jats" else _ref_payload_elsevier(root)
+    bindings = []
+    refs_payload = (_ref_payload_jats if flavor == "jats" else _ref_payload_elsevier)(root, bindings)
     if refs_payload is not None:
         # References 章节块（正文流内可见 + 结构化 payload 双产物，与 PDF 路径同构）
         walker.heading("References", 1)
-        for item in refs_payload["references"]:
-            walker.blocks.append({"type": "ref_text", "text": item["raw"], "page_idx": 0})
+        walker.relations.references(bindings, walker.blocks)
+    report = walker.relations.finish(walker.blocks)
+    report["degraded"] = {"figures": walker.degraded_figures, "formulas": walker.degraded_formulas}
+    (staging_dir / "xml_links.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8", newline="\n")
 
     if progress:
         progress("落盘 staging 产物", 0.8)

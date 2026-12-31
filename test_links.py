@@ -1189,12 +1189,12 @@ class TestPublisherDests(unittest.TestCase):
         res = self._run(text, [("19", "bm_CR19"), ("20", "bm_CR20")], blocks)
         self.assertEqual(
             blocks[0].content,
-            "studied as cathodes for $SIBs$[[19](#ref-19), [20](#ref-20)] , "
+            "studied as cathodes for $SIBs$<sup>[19](#ref-19), [20](#ref-20)</sup> , "
             "and in particular Mn-based.")
         self.assertEqual(res.stats.get("ref"), [2, 0])
 
     def test_superscript_cite_whole_span_range_recovered(self):
-        # 整段上标引文数学段含区间：$^{11-18}$ → [[11](#ref-11)-[18](#ref-18)]
+        # 整段上标引文数学段含区间，保留原上标和短横线，只连有目标的两个端点。
         text = "layered oxides, polyanion compounds, and Prussian-blue analogs 11-18 ."
         blocks = [
             ProcessedBlock(
@@ -1208,7 +1208,7 @@ class TestPublisherDests(unittest.TestCase):
         self.assertEqual(
             blocks[0].content,
             "layered oxides, polyanion compounds, and Prussian-blue analogs "
-            "[[11](#ref-11)-[18](#ref-18)] .")
+            "<sup>[11](#ref-11)-[18](#ref-18)</sup> .")
         self.assertEqual(res.stats.get("ref"), [2, 0])
 
     def test_superscript_cite_span_incomplete_dropped(self):

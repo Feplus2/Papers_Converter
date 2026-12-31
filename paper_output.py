@@ -12,9 +12,10 @@ from pathlib import Path
 import yaml
 
 from slug import safe_slug
+from conversion_audit import AUDIT_FILE
 
 logger = logging.getLogger(__name__)
-PAPER_FILES = ("images", "source.pdf", "source.xml", "references.json", "paper.md")
+PAPER_FILES = ("images", "source.pdf", "source.xml", "references.json", AUDIT_FILE, "paper.md")
 
 # MinerU 将表格中的结构式、图例等保存为单元格内的本地 HTML 图片。
 HTML_IMAGE_RE = re.compile(

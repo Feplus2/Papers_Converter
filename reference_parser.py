@@ -9,7 +9,7 @@
    paper.md 的 #ref-N 锚点同源，阅读器据此把卡片对上条目。
 2. 辅助模型批量提取字段（禁思考，JSON 数组）：{n, raw, title, authors[],
    year, venue, doi?}；条目数与规则切分差 >20% 或任何失败 → 整段降级为
-   规则切分（title=raw，year 用正则尽力而为），不阻塞转换。
+   规则切分（title 留空，year 用正则尽力而为），不阻塞转换。
 3. DOI 确定性正则层（10\\.\\d{4,9}/\\S+ 从 raw 提取）与 LLM 结果互校，
    冲突以正则为准；LLM 给出的 doi 也要过同一正则形态校验（防幻觉）。
 4. references.json 与 paper.md 共用切分结果和编号。无参考文献区时不产文件。
@@ -18,6 +18,7 @@
 import json
 import logging
 import re
+import tempfile
 import unicodedata
 from collections import Counter
 from copy import copy
@@ -25,6 +26,7 @@ from pathlib import Path
 
 import config
 import llm_thinking
+from conversion_audit import record
 from link_extractor import _REF_NUM_RE
 
 logger = logging.getLogger(__name__)
@@ -101,12 +103,17 @@ def _looks_like_author(text: str) -> bool:
                            or _AUTHOR_PREFIX_RE.match(text) is not None)
 
 
+def author_year_start(text):
+    """首姓、名字缩写和年份同时存在。长作者表的年份常在第 100 个字符之后。"""
+    return re.match(r"^([^\W\d_][^\d,;()\n]{0,55}),\s*[A-Z]\..{0,280}?\(((?:19|20)\d\d[a-z]?)\)", text)
+
+
 def _comparison_key(text: str) -> str:
     """仅供原文比对，写回仍用 PDF 字符。"""
-    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+    return "".join(c for c in unicodedata.normalize("NFKD", text).casefold() if c.isalnum())
 
 
-def _native_gap(text, left, right, lo, hi, style):
+def _native_gap(text, left, right, lo, hi, style, *, inspect_damage=False):
     """要求同页、同款、唯一、顺序连续，左侧整条和右侧作者前缀都能和 OCR 对上。"""
     marks = [m for m in re.finditer(_REF_NUM_RE.pattern, text, re.M)
              if m.lastindex == style]
@@ -127,14 +134,46 @@ def _native_gap(text, left, right, lo, hi, style):
         entry = " ".join(text[m.start():nxt.start()].split())
         if not (30 <= len(entry) <= 1800 and _looks_like_author(text[m.end():nxt.start()])
                 and re.search(r"\b(?:1[5-9]|20)\d{2}\b", entry)
-                and not re.search(r"[\x00-\x1f\ufffd<>]", entry)):
+                and not re.search(r"[<>]", entry)
+                and (inspect_damage or not re.search(r"[\x00-\x1f\ufffd]", entry))):
             return []
         raw.append(entry)
     return raw
 
 
-def _restore_gaps(blocks: list, source_pdf: Path) -> list:
-    """仅补同页漏掉的一两条。已有脚注、公式、异页或无法逐字核对的残段一律不动。"""
+def _reunite_formula(raw, left, eq, right):
+    """文献标题内的化学式被独立识别。只接受原条目中唯一、含小数点与运算符的完整匹配。"""
+    boxes = [b.source_parts[0].get("bbox") if getattr(b, "source_parts", None) else None
+             for b in (left, eq, right)]
+    if not all(boxes):
+        return None
+    before, box, after = boxes
+    if not (before[3] <= box[1] < box[3] <= after[1]
+            and max(before[0], after[0]) <= box[0] < box[2] <= min(before[2], after[2])):
+        return None
+    tex = eq.content.strip()
+    if not (tex.startswith("$$") and tex.endswith("$$")):
+        return None
+    tex = tex[2:-2].strip()
+    if tex.count(r"\mathrm") < 2 or not re.search(r"_\s*\{", tex):
+        return None
+    simple = re.sub(r"\\(?:mathrm|left|right)\b", "", tex)
+    simple = re.sub(r"[\s_{}]", "", simple)
+    if len(simple) < 10 or not re.fullmatch(r"[A-Za-z0-9.\[\]()+-]+", simple):
+        return None
+    native = raw.translate(str.maketrans("–−", "--"))
+    if native.count(simple) != 1:
+        return None
+    pos = native.index(simple)
+    if (pos == 0 or (native[pos-1].isalnum() or native[pos+len(simple):pos+len(simple)+1].isalnum())
+            or tex.count("{") != tex.count("}")):
+        return None
+    # 写回原式，公式内容与符号不重排，只将行间分隔变为行内分隔。
+    return raw[:pos] + "$" + tex + "$" + raw[pos+len(simple):]
+
+
+def _restore_gaps(blocks: list, source_pdf: Path, audit=None) -> list:
+    """只补同页漏掉的一两条。保护脚注、异页及无法逐字核对的残段。"""
     numbered = [(i, int(m[m.lastindex]), m.lastindex) for i, b in enumerate(blocks)
                 if b.kind == "reference" and (m := _REF_NUM_RE.match(b.content or ""))]
     counts = Counter(n for _, n, _ in numbered)
@@ -143,8 +182,10 @@ def _restore_gaps(blocks: list, source_pdf: Path) -> list:
             if style == other and hi - lo in (2, 3) and counts[lo] == counts[hi] == 1
             and not any(counts[n] for n in range(lo + 1, hi))
             and blocks[i].src_page is not None and blocks[i].src_page == blocks[j].src_page
-            and all(b.kind == "reference" and b.src_page == blocks[i].src_page
-                    for b in blocks[i+1:j])]
+            and (all(b.kind == "reference" and b.src_page == blocks[i].src_page
+                     for b in blocks[i+1:j])
+                 or (hi == lo+2 and j == i+2 and blocks[i+1].kind == "equation"
+                     and blocks[i+1].src_page == blocks[i].src_page))]
     if not gaps:
         return blocks
     import fitz
@@ -160,10 +201,25 @@ def _restore_gaps(blocks: list, source_pdf: Path) -> list:
             if page not in pages:
                 pages[page] = doc[page].get_text()
             raw = _native_gap(pages[page], blocks[i].content, blocks[j].content, lo, hi, style)
-            if not raw:
-                continue
+            equation = j == i+2 and blocks[i+1].kind == "equation"
             tail = _comparison_key(" ".join(b.content for b in blocks[i+1:j]))
-            if j > i + 1 and (len(tail) < 20 or not _comparison_key(raw[-1]).endswith(tail)):
+            if not raw:
+                # 原页有损坏字形时，不能把已证实属于缺号的残尾黏进上一条。
+                if not equation and j == i+2 and hi == lo+2 and len(tail) >= 20:
+                    suspect = _native_gap(pages[page], blocks[i].content, blocks[j].content, lo, hi,
+                                          style, inspect_damage=True)
+                    if suspect and _comparison_key(suspect[0]).endswith(tail):
+                        fragment = copy(blocks[i+1])
+                        fragment.unconfirmed_tail = True
+                        result[i+1] = fragment
+                        record(audit, "reference.damaged_text", page=page+1, number=lo+1)
+                continue
+            if equation:
+                value = _reunite_formula(raw[0], blocks[i], blocks[i+1], blocks[j])
+                if not value:
+                    continue
+                raw = [value]
+            elif j > i + 1 and (len(tail) < 20 or not _comparison_key(raw[-1]).endswith(tail)):
                 continue
             # PDF 的脚注、段落可能就是 OCR 错分的同一条，不能再插一份。
             if any(b.src_page == page and b.kind != "reference"
@@ -175,13 +231,18 @@ def _restore_gaps(blocks: list, source_pdf: Path) -> list:
                 part = copy(blocks[i])
                 part.content = text
                 part.bbox = None
+                part.source_parts = [{"page": page + 1, "role": "native_reference"}]
+                if equation:
+                    part.source_parts.extend(blocks[i+1].source_parts)
                 additions.append(part)
             result[i+1:j] = additions
+            record(audit, "reference.formula" if equation else "reference.gap", changed=True,
+                   page=page+1, numbers=list(range(lo+1, hi)))
             logger.info("  PDF 第 %d 页文字层补齐参考文献 %s", page+1, list(range(lo+1, hi)))
     return result
 
 
-def structure_references(blocks: list, source_pdf: Path | None = None) -> tuple[list, list[dict]]:
+def structure_references(blocks: list, source_pdf: Path | None = None, *, audit=None) -> tuple[list, list[dict]]:
     """同时生成可逐条挂锚的块序列和条目列表。仅拆粘连条目，保留源页和原文顺序。"""
     refs = [(b, b.content.strip()) for b in blocks if b.kind == "reference" and b.content]
     starts = [_REF_NUM_RE.match(t) for _, t in refs]
@@ -218,7 +279,7 @@ def structure_references(blocks: list, source_pdf: Path | None = None) -> tuple[
         # 一块以续行开头、块内又有新条目时，前缀也必须保留。
         prefix = text[:marks[0][0]].strip() if marks else text
         if prefix:
-            if entries:
+            if entries and not getattr(block, "unconfirmed_tail", False):
                 entries[-1]["raw"] += " " + prefix
             else:
                 entries.append({"n": None, "raw": prefix})
@@ -245,8 +306,7 @@ def structure_references(blocks: list, source_pdf: Path | None = None) -> tuple[
         deduped.append(e)
     # 作者-年份制（APA 等）整条目无编号：一个编号起点都没找到时，
     # 每个 reference 块即一条（madler2001 实测），n=None 由阅读器按位置对齐。
-    # 续行判定：APA 条目首部必有 (年份)，块首 100 字符内无 (19xx/20xx) 的
-    # 视为上一条的续行（如 "Wiley." 出版社残段）
+    # 续行判定：没有年份的短残段（如 "Wiley."）并入上一条。长作者表另核姓和缩写。
     if deduped and not any(e["n"] is not None for e in deduped):
         deduped = []
         for b in blocks:
@@ -255,7 +315,8 @@ def structure_references(blocks: list, source_pdf: Path | None = None) -> tuple[
             text = (b.content or "").strip()
             if len(text) < 6:
                 continue
-            if deduped and not re.search(r"^.{0,100}\((?:19|20)\d{2}[a-z]?\)", text):
+            if deduped and not (re.search(r"^.{0,100}\((?:19|20)\d{2}[a-z]?\)", text)
+                                or author_year_start(text)):
                 deduped[-1]["raw"] += " " + text
             else:
                 deduped.append({"n": None, "raw": text})
@@ -263,11 +324,26 @@ def structure_references(blocks: list, source_pdf: Path | None = None) -> tuple[
         blocks = [part for b in blocks for part in replacements.get(id(b), [b])]
     if source_pdf:
         try:
-            restored = _restore_gaps(blocks, source_pdf)
+            restored = _restore_gaps(blocks, source_pdf, audit)
             if restored != blocks:
-                return structure_references(restored)
+                return structure_references(restored, audit=audit)
         except Exception as exc:
             logger.warning("  原文核对失败，保留 OCR 参考文献: %s", exc)
+    if audit is not None:
+        nums = [e["n"] for e in deduped if e["n"] is not None]
+        unique = Counter(nums)
+        audit["references"] = {"entries": len(deduped), "numbered": len(nums), "unique": len(unique)}
+        repeated = sorted(n for n, count in unique.items() if count > 1)
+        if repeated:
+            record(audit, "reference.repeated", numbers=repeated)
+        if len(unique) >= 5 and max(unique)-min(unique) <= len(unique)+50:
+            gaps = [n for n in range(min(unique), max(unique)) if n not in unique]
+            if gaps:
+                record(audit, "reference.missing", numbers=gaps)
+        for a, b in zip(nums, nums[1:]):
+            if a > b and not any(v["code"] == "reference.inversion" and v["numbers"] == [a, b]
+                                 for v in audit["review"]):
+                record(audit, "reference.restart" if b == 1 else "reference.inversion", numbers=[a, b])
     return blocks, deduped
 
 
@@ -364,14 +440,14 @@ def _san_authors(v) -> list:
 def build_references(entries: list[dict], use_llm: bool = True) -> tuple[list[dict], str]:
     """规则切分 + LLM 字段 + DOI 正则互校。返回 (条目列表, source)。
 
-    source: "llm"（LLM 提取成功）/ "rule"（降级：title=raw，其余尽力而为）。
+    source: "llm"（LLM 提取成功）/ "rule"（降级：title 留空，其余尽力而为）。
     """
-    items = _llm_extract(entries, use_llm)
+    items = _llm_extract(entries, use_llm=True) if use_llm else None
     source = "llm"
-    if items is None or abs(len(items) - len(entries)) > max(2, 0.2 * len(entries)):
+    if not items or abs(len(items) - len(entries)) > max(2, 0.2 * len(entries)):
         if items is not None:
             logger.warning(
-                f"  参考文献 LLM 条目数 {len(items)} 与规则切分 {len(entries)} 差 >20%"
+                f"  参考文献 LLM 有效条目数 {len(items)} 与规则切分 {len(entries)} 不匹配"
                 "（整段降级规则切分）")
         items = None
         source = "rule"
@@ -453,3 +529,31 @@ def dump_references(payload: dict, paper_dir: Path) -> Path:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n",
                     encoding="utf-8", newline="\n")
     return path
+
+
+def enrich_selected_references(paper_dir: Path) -> None:
+    """仅补全 PDF 最终稿。失败时原规则文件仍可读，不能让字段提取改动条目身份。"""
+    path = paper_dir / "references.json"
+    try:
+        payload = json.loads(path.read_text("utf-8"))
+        rows = payload["references"]
+        if payload.get("source") != "rule" or not rows or len(rows) != payload.get("count"):
+            return
+        entries = [{"n": row["n"], "raw": row["raw"]} for row in rows]
+        enriched, source = build_references(entries, use_llm=True)
+        if source != "llm":
+            return
+        if [{"n": r["n"], "raw": r["raw"]} for r in enriched] != entries:
+            logger.warning("  参考文献补全结果与原条目不一致，保留规则字段")
+            return
+        updated = []
+        for original, item in zip(rows, enriched):
+            fields = {k: item[k] for k in ("title", "authors", "year", "venue", "doi")
+                      if item.get(k)}
+            updated.append({**original, **fields})
+        with tempfile.TemporaryDirectory(dir=paper_dir, prefix=".refs-") as tmp:
+            draft = dump_references({**payload, "source": source, "references": updated}, Path(tmp))
+            draft.replace(path)
+        logger.info(f"  最终稿参考文献字段已补全: {len(updated)} 条")
+    except Exception as exc:
+        logger.warning(f"  最终稿参考文献补全失败，保留规则文件: {exc}")

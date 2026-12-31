@@ -11,6 +11,7 @@ from html import unescape
 from pathlib import Path
 
 import config
+from conversion_audit import record, tag_sources
 import llm_thinking
 from article_boundary import apply_article_boundary, trim_next_article_column
 from cover_detect import detect_cover_pages
@@ -146,6 +147,8 @@ def _normalize_citation_sup(text: str) -> str:
 # 仅失去数学样式，且此类区间在正文中通常不带链接注释，影响可控
 _CITATION_MATH_RE = re.compile(
     r"\$\s*(\[\d+(?:\s*[,\u2013\u2014;-]\s*\d+)*\])\s*\$")
+_ESCAPED_EMAIL = re.compile(
+    r"(?<![\w\\@:/])[\w.+-]+(?:\\_[\w.+-]+)+@(?:[a-z0-9-]+\.)+[a-z]{2,}(?![\w-])", re.I | re.ASCII)
 
 
 def _normalize_inline(text: str) -> str:
@@ -161,11 +164,13 @@ def _normalize_inline(text: str) -> str:
         text = re.sub(r"<sub>\s*</sub>", "", text)
         # JATS 的上标引文已经有 Markdown 链接。包进 LaTeX 会让渲染器把
         # 链接当公式，既无法点击又破坏公式语法。保留化学价态等真正的上标。
-        text = re.sub(r"<sup>([^<>]*\]\(#ref-\d+\)[^<>]*)</sup>", r"\1", text)
         # 纯脚注符号（\* * † ‡ § ¶ # ☒ ✉）不包 LaTeX（$^{\*}$ 等非法 KaTeX）
         text = re.sub(r"<sup>([\\*†‡§¶#☒✉\s]+)</sup>", r"\1", text)
-        text = re.sub(r"<sup>(.*?)</sup>", r"$^{\1}$", text, flags=re.S)
-        text = re.sub(r"<sub>(.*?)</sub>", r"$_{\1}$", text, flags=re.S)
+        def script(m):
+            if "](" in m[2]:
+                return m[0]
+            return "$" + ("^" if m[1] == "sup" else "_") + "{" + m[2] + "}$"
+        text = re.sub(r"<(sup|sub)>(.*?)</\1>", script, text, flags=re.S)
         # 样式标签（<i>/<em>/<b>/<u>/<span>）只去标签留内容（Zotero 标题常带 <i>via</i>）
         text = re.sub(r"</?(?:i|em|b|u|span)(?:\s[^>]*)?>", "", text)
     # MinerU 引文上标化（"$^{[1-7]}" / "$^{[12]}"）回改契约形式（"[1-7]" / "[12]"）；
@@ -176,6 +181,11 @@ def _normalize_inline(text: str) -> str:
     text = _CITATION_MATH_RE.sub(r"\1", text)
     if "\xa0" in text:
         text = text.replace("\xa0", " ")
+    # GFM 识别带转义下划线的邮箱时会产生无位置的文本节点，译文视图无法定位替换区间。
+    # 仅撤掉纯文本邮箱中的冗余转义，保留公式、路径和链接里的字符。
+    if "\\_" in text and "@" in text:
+        text = _ESCAPED_EMAIL.sub(
+            lambda m: m[0] if text[:m.start()].count("$") % 2 else m[0].replace("\\_", "_"), text)
     return text
 
 # 噪声块类型（直接丢弃）
@@ -325,6 +335,8 @@ class ProcessedBlock:
         # 与 page_idx 分离：page_idx 只标图片/表格块且有合并语义（_merge_paragraph_fragments
         # 依赖现状），src_page 是纯溯源属性，不参与任何既有逻辑
         self.src_page = kwargs.get("src_page")
+        self.source_parts = kwargs.get("source_parts") or []
+        self.table_parts = kwargs.get("table_parts") or []
 
     def __repr__(self):
         return f"<{self.kind}: {self.content[:50]}...>"
@@ -340,7 +352,7 @@ class ProcessedBlock:
 
 def process_content(content_list: list[dict], images_dir: str = "",
                     use_llm: bool = False, title: str = "",
-                    doi: str = "") -> list[ProcessedBlock]:
+                    doi: str = "", *, audit: dict | None = None) -> list[ProcessedBlock]:
     """
     处理 content_list，返回结构化的 ProcessedBlock 列表。
 
@@ -353,6 +365,9 @@ def process_content(content_list: list[dict], images_dir: str = "",
     Returns:
         ProcessedBlock 列表
     """
+    if content_list and "_source_parts" not in content_list[0]:
+        content_list = tag_sources(content_list)
+
     # Step 1: 检测并跳过封面页（只可能判 page 0，判定依据带日志，见 cover_detect）
     cover_pages = detect_cover_pages(content_list, title=title, doi=doi,
                                      use_llm=None if use_llm else False)
@@ -381,7 +396,7 @@ def process_content(content_list: list[dict], images_dir: str = "",
     filtered = _merge_cross_page_tables(filtered)
 
     # Step 3: 构建 IR
-    blocks = _build_ir(filtered, images_dir)
+    blocks = _build_ir(filtered, images_dir, audit=audit)
 
     # Step 3.5: 脏 PDF 文章边界切分（杂志截页类：标题锚点头切 + References 后尾切，
     # 锚点强信号触发，弱信号不动刀；见 article_boundary 与 docs/structure-detection.md）
@@ -692,17 +707,27 @@ def _llm_classify(blocks, heading_idxs, feat, classes, title) -> None:
 # 避免把题目里提到 funding 等词的文献续行截掉。
 _AFTER_REFERENCES = re.compile(
     r"^(?:(?i:acknowledg(?:e)?ments?|funding|author contributions|supplementary materials?|"
-    r"supporting information|致谢|作者简介)\s*[:：]|"
+    r"supporting information|conflicts? of interest|致谢|作者简介)\s*[:：]|"
+    r"(?i:copyright)\s*©\s*(?:19|20)\d{2}\b|"
     r"(?:[A-Z]\S*\s+){2,5}received (?:his|her|their) (?:[BMD]\.|Ph\.?D|degree|doctorate))")
 
 
-def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list[ProcessedBlock]:
+def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False,
+              audit: dict | None = None) -> list[ProcessedBlock]:
     """将过滤后的块转换为 IR"""
     result = []
     current_page = -1
     in_references = False
     skip_related = False  # 跳过 "You may also like" 推荐列表项
     last_footnote = None  # 最近一条编号脚注块（跨页断注续行归并用）
+
+    def make_block(*args, **kwargs):
+        item = ProcessedBlock(*args, source_parts=block.get("_source_parts"), **kwargs)
+        if xml and block.get("xml_anchor"):
+            item.xml_anchor = block["xml_anchor"]
+        if xml and item.kind == "table":
+            item.xml_table_image = block.get("xml_table_image")
+        return item
 
     for block in blocks:
         page_idx = block.get("page_idx", 0)
@@ -712,10 +737,12 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
         # 页码锚点
         if not xml and page_idx != current_page:
             current_page = page_idx
-            result.append(ProcessedBlock("page_anchor", content=str(page_idx + 1), page_idx=page_idx))
+            result.append(make_block("page_anchor", content=str(page_idx + 1), page_idx=page_idx))
 
         # 跳过空文本块（非图片/公式/表格/列表——list 块文本在 list_items 数组里，
         # 没有 text 字段，曾被此处静默丢弃：forecast 整个文献区丢失事故）
+        if block_type == "text" and block.get("_table_cue"):
+            continue
         if not text and block_type not in ("image", "chart", "equation", "table", "list"):
             continue
 
@@ -724,12 +751,14 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
             # 出版社已声明段落和章节，不用 PDF 的噪声、段落合并和标题猜测规则。
             level = block.get("text_level")
             if level:
-                result.append(ProcessedBlock("heading", content=_heading_plain_math(text),
+                result.append(make_block("heading", content=_heading_plain_math(text),
                                              level=level))
             else:
-                paragraph = ProcessedBlock("paragraph", content=text)
-                paragraph.xml_anchor = block.get("xml_anchor")
-                result.append(paragraph)
+                result.append(make_block("paragraph", content=text))
+            continue
+        if xml and block_type == "page_footnote" and block.get("xml_anchor"):
+            # 有显式 XML 目标的脚注保留原标签和可见段落，避免未被 Pandoc 引用的定义被吞。
+            result.append(make_block("paragraph", content=text))
             continue
         if block_type == "text" and block.get("text_level"):
             # 跳过噪声标题（"You may also like" / 期刊名等出版元数据）
@@ -746,7 +775,7 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
             else:
                 in_references = False
             # text_level 仅作弱提示；真实层级由 _assign_heading_levels 重建
-            result.append(ProcessedBlock("heading", content=text, level=block["text_level"],
+            result.append(make_block("heading", content=text, level=block["text_level"],
                                          src_page=page_idx))
             continue
 
@@ -769,7 +798,7 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
                             or not re.search(r'[.!?…]["\'\)\]]*\s*$', prev_t):
                         last_footnote.content = prev_t + " " + text
                         continue
-                nb = ProcessedBlock("footnote",
+                nb = make_block("footnote",
                                     content=stripped if n is not None else text,
                                     src_page=page_idx)
                 nb.note_num = n
@@ -789,10 +818,10 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
                 if not it:
                     continue
                 if block.get("sub_type") == "ref_text" or in_references:
-                    result.append(ProcessedBlock("reference", content=it,
+                    result.append(make_block("reference", content=it,
                                                  src_page=page_idx))
                 else:
-                    result.append(ProcessedBlock("paragraph", content=it,
+                    result.append(make_block("paragraph", content=it,
                                                  src_page=page_idx))
             continue
 
@@ -801,7 +830,7 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
             in_references = False
         if block_type == "ref_text" or (in_references and block_type == "text"):
             if text:
-                result.append(ProcessedBlock("reference", content=text, src_page=page_idx))
+                result.append(make_block("reference", content=text, src_page=page_idx))
             continue
 
         # --- 公式 ---
@@ -812,7 +841,7 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
             eq_text = text
             if not eq_text.startswith("$$"):
                 eq_text = f"$$\n{eq_text}\n$$"
-            result.append(ProcessedBlock("equation", content=eq_text, src_page=page_idx,
+            result.append(make_block("equation", content=eq_text, src_page=page_idx,
                                          bbox=block.get("bbox")))
             continue
 
@@ -825,8 +854,8 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
             if body:
                 # 表体内同样可能有断裂上下标与上标化引文（HTML 表格不经 _normalize_inline）
                 body = _normalize_citation_sup(_repair_script_frac(body))
-            caption = _extract_table_caption(block)
-            if not xml and (not caption or _is_junk_caption(caption)):
+            caption = (" ".join(block.get("table_caption") or []) if xml else _extract_table_caption(block))
+            if (body or block.get("img_path")) and not xml and (not caption or _is_junk_caption(caption)):
                 # caption 缺失/是垃圾时，尝试绑定紧邻前驱的 "Table N" 段落为表注
                 # （RSC 版式：表注常被页脚噪声粘连成独立文本块）
                 if result and result[-1].kind == "paragraph" \
@@ -834,17 +863,21 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
                     caption = result.pop().content
             if body:
                 body, rescued = (body, []) if xml else _rescue_prose_cells(body, page_idx)
+                for item in rescued:
+                    item.source_parts = [dict(p, role="table_cell")
+                                         for p in block.get("_table_parts") or block.get("_source_parts", [])
+                                         if p.get("relation") != "candidate"]
                 if body:
-                    result.append(ProcessedBlock(
+                    result.append(make_block(
                         "table", content=body, caption=caption, page_idx=page_idx,
-                        src_page=page_idx,
+                        src_page=page_idx, bbox=block.get("bbox"), table_parts=block.get("_table_parts"),
                     ))
                 result.extend(rescued)
             elif block.get("img_path"):
                 # 无 HTML 表体时退化为图片（table_image 类型，不进图组编号、
                 # 保留表注，避免被误编成 "Figure N"）
                 cap = caption if not _is_junk_caption(caption) else ""
-                result.append(ProcessedBlock(
+                result.append(make_block(
                     "table_image",
                     content=cap or "Table",
                     caption=cap,
@@ -853,7 +886,7 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
                     src_page=page_idx,
                 ))
             for note in _media_notes(block, caption):
-                result.append(ProcessedBlock("media_note", content=note, src_page=page_idx))
+                result.append(make_block("media_note", content=note, src_page=page_idx))
             continue
 
         # --- 图片/图表 ---
@@ -864,7 +897,13 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
             notes = _media_notes(block, caption)
             # 双栏图注有时前半截在 footnote，后半截才在 caption。只有明确的
             # 领起图号才交换顺序，普通注释留在图下方单独成段。
-            if (notes and _FIG_CAP_START_RE.match(notes[0])
+            compact = None
+            if notes and not xml:
+                compact = _compact_figure_note(block, caption, notes, blocks, images_dir)
+            if compact:
+                record(audit, "figure.caption_from_note", changed=True,
+                       number=compact, parts=block.get("_source_parts", []))
+            if (notes and (compact or _FIG_CAP_START_RE.match(notes[0]))
                     and not _FIG_NUM_RE.match(caption)):
                 caption = " ".join(notes + [caption]).strip()
                 notes = []
@@ -880,7 +919,7 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
                                      caption, re.I))
                 if lower_start or prose_like:
                     body_text, caption = caption, ""
-            result.append(ProcessedBlock(
+            result.append(make_block(
                 "image",
                 content=caption,
                 caption=caption,
@@ -892,9 +931,9 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
                 src_page=page_idx,
             ))
             for note in notes:
-                result.append(ProcessedBlock("media_note", content=note, src_page=page_idx))
+                result.append(make_block("media_note", content=note, src_page=page_idx))
             if body_text:
-                result.append(ProcessedBlock("paragraph", content=body_text,
+                result.append(make_block("paragraph", content=body_text,
                                              page_idx=page_idx, src_page=page_idx))
             continue
 
@@ -917,9 +956,9 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
                 text, re.S)
             if h3_match and _DOTTED_NUM_RE.match(text):
                 h3_title = f"{h3_match.group(1)} {h3_match.group(2).strip()}"
-                result.append(ProcessedBlock("heading", content=h3_title, level=3,
+                result.append(make_block("heading", content=h3_title, level=3,
                                              src_page=page_idx))
-                result.append(ProcessedBlock("paragraph",
+                result.append(make_block("paragraph",
                                              content=h3_match.group(3).strip(),
                                              src_page=page_idx))
                 continue
@@ -927,9 +966,9 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
             abstract_match = re.match(r"^(?:abstract|conspectus)[:\.\s]+(.+)", text, re.IGNORECASE | re.DOTALL)
             if abstract_match:
                 # 先插入 Abstract heading
-                result.append(ProcessedBlock("heading", content="Abstract", level=1,
+                result.append(make_block("heading", content="Abstract", level=1,
                                              src_page=page_idx))
-                result.append(ProcessedBlock("paragraph", content=abstract_match.group(1).strip(),
+                result.append(make_block("paragraph", content=abstract_match.group(1).strip(),
                                              src_page=page_idx))
                 continue
             # 中文摘要（"摘 要 ..." / 允许机构行等短前缀粘连："（xx大学...) 摘 要 ..."）
@@ -939,14 +978,14 @@ def _build_ir(blocks: list[dict], images_dir: str, *, xml: bool = False) -> list
                     and not re.search(r"[A-Za-z0-9\u4e00-\u9fff]$", zh_match.group(1)):
                 prefix = zh_match.group(1).strip()
                 if prefix:
-                    result.append(ProcessedBlock("paragraph", content=prefix,
+                    result.append(make_block("paragraph", content=prefix,
                                                  src_page=page_idx))
-                result.append(ProcessedBlock("heading", content="摘要", level=1,
+                result.append(make_block("heading", content="摘要", level=1,
                                              src_page=page_idx))
-                result.append(ProcessedBlock("paragraph", content=zh_match.group(3).strip(),
+                result.append(make_block("paragraph", content=zh_match.group(3).strip(),
                                              src_page=page_idx))
             else:
-                result.append(ProcessedBlock("paragraph", content=text, src_page=page_idx))
+                result.append(make_block("paragraph", content=text, src_page=page_idx))
 
     return result
 
@@ -957,7 +996,8 @@ def process_xml_content(content_list: list[dict], abstract: str = "") -> list[Pr
     if abstract and not any(b.kind == "heading" and b.content.lower() in ("abstract", "摘要")
                             for b in blocks):
         blocks[:0] = [ProcessedBlock("heading", content="Abstract"),
-                      ProcessedBlock("paragraph", content=_normalize_inline(abstract))]
+                      ProcessedBlock("paragraph", content=_normalize_inline(abstract),
+                                     source_parts=[{"role": "xml_abstract"}])]
 
     # 一个 XML 图元素已是一幅图，不能把相邻的无编号图当成后图的子图。
     names = set()
@@ -1090,6 +1130,39 @@ _FIG_CAP_START_RE = re.compile(
     r"(?:\s*([.:|])\s+|\s+(?=\(?[a-zA-Z]\)\s|[a-z]\s+[A-Z]|[A-Z]))")
 
 
+_COMPACT_NOTE_RE = re.compile(
+    r"^(?i:Fig(?:ure)?\.?)\s*([1-9]\d*(?:\.\d+)*)\s*\|(?=[A-Z][a-z]{2,}\s+[A-Za-z])")
+
+
+def _compact_figure_note(block: dict, caption: str, notes: list[str],
+                         blocks: list[dict], images_dir: str) -> str | None:
+    """竖线后缺空格的图题只从有图的媒体附注恢复，不放宽正文和游离图注规则。"""
+    match = _COMPACT_NOTE_RE.match(notes[0])
+    if not match or (caption and not caption[0].islower()):
+        return None
+    if re.search(r"\bFig(?:ure)?\.?\s*\d+(?:\.\d+)*\s*[|:]", notes[0][match.end():], re.I):
+        return None
+    if any(_FIG_NUM_RE.match(s) or _SEPARATE_FIG_RE.match(s) for s in [caption, *notes[1:]]):
+        return None
+    name = Path(block.get("img_path") or "").name
+    embedded = block.get("_pdf_png")
+    if not (isinstance(embedded, bytes) and embedded) and not (
+            images_dir and name and (Path(images_dir) / name).is_file()):
+        return None
+    # 同编号已由其他媒体声明时保留原注，不制造重复锚点。
+    number = match[1]
+    for other in blocks:
+        if other is block or other.get("type") not in ("chart", "image"):
+            continue
+        for key in ("chart_caption", "image_caption", "chart_footnote", "image_footnote"):
+            parts = other.get(key) or []
+            for part in ([parts] if isinstance(parts, str) else parts):
+                found = _FIG_NUM_RE.match(part.strip())
+                if found and found[1] == number:
+                    return None
+    return number
+
+
 def _extract_table_caption(block: dict) -> str:
     """从表格块提取 caption（table_caption 列表合并；剥离页脚噪声前缀与续表标记）"""
     captions = block.get("table_caption") or []
@@ -1117,6 +1190,7 @@ def _extract_table_caption(block: dict) -> str:
 # 续表标记（caption 含这些即判为续表）
 _TABLE_CONT_RE = re.compile(
     r"\(?\s*(continued|contd\.?|cont\.?|cont'd|续表|续上表|接续)\s*\)?\s*$", re.I)
+_TABLE_FOOTER_RE = re.compile(r"\(continued on (?:the )?(?:following|next) page\)", re.I)
 
 # 垃圾 caption（页眉页脚被误当表注）：按无 caption 处理
 _TABLE_JUNK_CAPTION_RES = [
@@ -1164,6 +1238,14 @@ def _is_junk_caption(cap: str) -> bool:
 
 def _can_merge_tables(t1: dict, t2: dict) -> bool:
     """判断相邻两页边界的两个表格是否同一逻辑表（保守：拿不准就拒）"""
+    # PP-StructureV3 会给表格套上完整 html/body。行拼接仅支持一张独立表，
+    # 否则新行会被写到 </html> 之后，浏览器中只剩散落的文字。
+    for t in (t1, t2):
+        body = (t.get("table_body") or "").strip()
+        if (not re.fullmatch(r"<table\b[^>]*>.*</table>", body, re.I | re.S)
+                or len(re.findall(r"</?table\b", body, re.I)) != 2
+                or not _table_rows_html(body)):
+            return False
     cap1 = _extract_table_caption(t1)
     cap2 = _extract_table_caption(t2)
     if _is_junk_caption(cap1):
@@ -1191,17 +1273,28 @@ def _exec_table_merge(t1: dict, t2: dict) -> None:
     body2 = t2.get("table_body") or ""
     rows1 = _table_rows_html(body1)
     rows2 = _table_rows_html(body2)
+    dropped = 0
 
     # 表头去重：t2 首行与 t1 首行同构则丢弃（最多查 3 行）
     if rows1:
         h1 = _row_cells_text(rows1[0])
-        dropped = 0
         while rows2 and dropped < 3 and _row_cells_text(rows2[0]) == h1:
             rows2.pop(0)
             dropped += 1
 
     merged = re.sub(r"</table>\s*$", "", body1, flags=re.I) + "".join(rows2) + "</table>"
     t1["table_body"] = merged
+    # 一段 HTML 有时已包含引擎拼好的多个原页，行号仅在能确定时记录。
+    for part in t2.get("_table_parts", []):
+        if part["relation"] == "body":
+            part["relation"] = "merged"
+            part["headers_removed"] = dropped
+            if rows2:
+                part["rows"] = [len(rows1) + 1, len(rows1) + len(rows2)]
+            else:
+                part.pop("rows", None)
+        t1.setdefault("_table_parts", []).append(part)
+    t1["_last_table_page"] = t2.get("page_idx", 0)
     if t2.get("table_footnote"):
         t1["table_footnote"] = (t1.get("table_footnote") or []) + t2["table_footnote"]
 
@@ -1215,12 +1308,30 @@ def _merge_cross_page_tables(blocks: list[dict]) -> list[dict]:
     def _is_table(b):
         return b.get("type") == "table" and (b.get("table_body") or "").strip()
 
+    previous = None
+    for b in blocks:
+        if b.get("type") != "table":
+            continue
+        if _is_table(b):
+            previous = b
+            part = dict((b.get("_source_parts") or [{}])[0], relation="body")
+            size = len(_table_rows_html(b["table_body"]))
+            if size:
+                part["rows"] = [1, size]
+            b["_table_parts"] = [part]
+        elif b.get("img_path"):
+            previous = None
+        elif previous is not None:
+            # 只记候选，不改表体。裁图时须验证原页表号、续表标记和实际内容。
+            previous["_table_parts"].append(dict(
+                (b.get("_source_parts") or [{}])[0], relation="candidate"))
+
     def _header_cells(t: dict) -> set:
         """表格首行单元格的归一化文本集合（与 _row_cells_text 同判据）"""
         rows = _table_rows_html(t.get("table_body") or "")
         return {txt for txt, _ in _row_cells_text(rows[0])} if rows else set()
 
-    def _has_text_between(i1, i2, t1, t2):
+    def _has_text_between(i1, i2, t1, t2, continuation_notes):
         # 中间的正文块会阻断合并；出版噪声块（会被 _clean_paragraph 丢弃的）不算；
         # 续页表头被引擎拆出的碎片文本块（与任一表格首行单元格逐字相同的短块）也不算
         cells = _header_cells(t1) | _header_cells(t2)
@@ -1229,6 +1340,11 @@ def _merge_cross_page_tables(blocks: list[dict]) -> list[dict]:
                 t = (b.get("text") or "").strip()
                 if not t:
                     continue
+                if _TABLE_FOOTER_RE.fullmatch(t):
+                    first_num = _table_num(_extract_table_caption(t1))
+                    if first_num and first_num == _table_num(_extract_table_caption(t2)):
+                        continuation_notes.append(b)
+                        continue
                 if len(t) <= 40 and re.sub(r"\s+", "", t).lower() in cells:
                     continue
                 if _clean_paragraph(t) is not None:
@@ -1242,12 +1358,15 @@ def _merge_cross_page_tables(blocks: list[dict]) -> list[dict]:
         for i1, i2 in zip(tidx, tidx[1:]):
             t1, t2 = blocks[i1], blocks[i2]
             # 同页相邻的是两张表，不合；必须跨页
-            if t2.get("page_idx", 0) <= t1.get("page_idx", 0):
+            if t2.get("page_idx", 0) <= t1.get("_last_table_page", t1.get("page_idx", 0)):
                 continue
-            if _has_text_between(i1, i2, t1, t2):
+            notes = []
+            if _has_text_between(i1, i2, t1, t2, notes):
                 continue
             if _can_merge_tables(t1, t2):
                 _exec_table_merge(t1, t2)
+                for note in notes:
+                    note["type"] = "_merged"
                 blocks[i2]["type"] = "_merged"
                 changed = True
                 break  # 重扫（链式）
@@ -1255,48 +1374,55 @@ def _merge_cross_page_tables(blocks: list[dict]) -> list[dict]:
     return [b for b in blocks if b.get("type") != "_merged"]
 
 
-# 表格内正文单元格判据：≥200 字符且含英文句子结构（正常数据表单元格不会命中）
+# 描述列里常有几百字。长度只能佐证正文，不能单独决定移走一个单元格。
 _PROSE_CELL_MIN = 200
 
 
 def _rescue_prose_cells(html_str: str, page_idx: int = 0) -> tuple[str, list]:
-    """拆分 MinerU 把正文/标题合并进表格 HTML 的版面缺陷单元格。
+    """恢复双栏页误并入表格的右栏章节，保留数据行特别是长工艺说明。
 
-    实测案例：双栏页左栏缩写表 + 右栏 "1 Introduction" 全部正文被并进
-    同一 <table>（正文藏在 colspan/rowspan 大单元格里），重解析也一样。
-    保守判据（正常数据表不会命中）：
-      - 正文单元格：纯文本 ≥200 字符且含句子结构 → 拆出为段落
-      - 编号标题单元格：跨列、短文本、点号编号前缀（"1 Introduction"）→ 拆出为标题
-    返回 (清理后的 table HTML, 拆出的 ProcessedBlock 列表)。
+    只接受右边缘同一组跨列单元格，须同时有编号标题和跨多行的长正文。
+    标题或段落单独出现时不移动。按原字符串位置删除，保留其他标签和属性。
     """
-    rows = re.findall(r"<tr[^>]*>.*?</tr>", html_str, re.S | re.I)
-    if not rows:
+    if not re.search(r"\browspan\s*=", html_str, re.I):
         return html_str, []
 
-    kept_rows = []
-    rescued: list[ProcessedBlock] = []
-    for row in rows:
-        kept_cells = []
-        for cell in re.findall(r"<t[dh][^>]*>.*?</t[dh]>", row, re.S | re.I):
-            text = unescape(re.sub(r"<[^>]+>", "", cell))
-            text = re.sub(r"\s+", " ", text).strip()
-            if len(text) >= _PROSE_CELL_MIN and re.search(r"[a-zA-Z]\. [A-Z(]", text):
-                rescued.append(ProcessedBlock("paragraph", content=text, page_idx=page_idx,
-                                              src_page=page_idx))
-                continue
-            attrs = cell[: cell.index(">")]
-            m = re.search(r'colspan="(\d+)"', attrs)
-            colspan = int(m.group(1)) if m else 1
-            if colspan >= 2 and 0 < len(text) < 120 and _DOTTED_NUM_RE.match(text):
-                rescued.append(ProcessedBlock("heading", content=text, level=1, page_idx=page_idx,
-                                              src_page=page_idx))
-                continue
-            kept_cells.append(cell)
-        if kept_cells:
-            kept_rows.append("<tr>" + "".join(kept_cells) + "</tr>")
+    def span(cell, name):
+        attr = re.search(rf"""\b{name}\s*=\s*["']?(\d{{1,4}})\b""", cell.split(">", 1)[0], re.I)
+        return int(attr[1]) if attr else 1
 
-    clean = "<table>" + "".join(kept_rows) + "</table>" if kept_rows else ""
-    return clean, rescued
+    headings = {}
+    sections = []
+    for row in re.finditer(r"<tr\b[^>]*>(.*?)</tr>", html_str, re.S | re.I):
+        cells = list(re.finditer(r"<t[dh]\b[^>]*>.*?</t[dh]>", row[1], re.S | re.I))
+        if len(cells) < 2:
+            continue
+        last = cells[-1]
+        colspan = span(last[0], "colspan")
+        if colspan < 2:
+            continue
+        edge = (sum(span(c[0], "colspan") for c in cells[:-1]), colspan)
+        text = re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", "", last[0]))).strip()
+        bounds = row.start(1) + last.start(), row.start(1) + last.end()
+        if 0 < len(text) < 120 and _DOTTED_NUM_RE.match(text):
+            headings[edge] = (*bounds, "heading", text)
+        elif (edge in headings and span(last[0], "rowspan") > 1 and len(text) >= _PROSE_CELL_MIN
+              and re.search(r"[a-zA-Z]\. [A-Z(]", text)):
+            if headings[edge]:
+                sections.append(headings[edge])
+                headings[edge] = None
+            sections.append((*bounds, "paragraph", text))
+
+    if not sections:
+        return html_str, []
+    rescued = []
+    kept, cursor = [], 0
+    for start, end, kind, text in sorted(sections):
+        kept.append(html_str[cursor:start])
+        cursor = end
+        rescued.append(ProcessedBlock(kind, content=text, page_idx=page_idx, src_page=page_idx,
+                                      **({"level": 1} if kind == "heading" else {})))
+    return "".join(kept) + html_str[cursor:], rescued
 
 
 def _assign_table_numbers(blocks: list[ProcessedBlock]) -> None:
@@ -1698,7 +1824,7 @@ def _split_figure_legends(blocks: list[ProcessedBlock]) -> list[ProcessedBlock]:
                 prev_para = (page, t)
                 continue
             nb = ProcessedBlock("fig_caption_text", content=caption,
-                                page_idx=page, src_page=b.src_page)
+                                page_idx=page, src_page=b.src_page, source_parts=b.source_parts)
             nb.fig_num = m.group(1)
             out.append(nb)
             continue
@@ -1725,9 +1851,10 @@ def _split_figure_legends(blocks: list[ProcessedBlock]) -> list[ProcessedBlock]:
                 if prefix:
                     out.append(ProcessedBlock("paragraph", content=prefix,
                                               page_idx=b.page_idx,
+                                              source_parts=b.source_parts,
                                               src_page=getattr(b, "src_page", None)))
                 nb = ProcessedBlock("fig_caption_text", content=m2.group(2).strip(),
-                                    page_idx=page, src_page=b.src_page)
+                                    page_idx=page, src_page=b.src_page, source_parts=b.source_parts)
                 nb.fig_num = m2.group(1)
                 out.append(nb)
                 continue
@@ -2121,6 +2248,10 @@ def _merge_paragraph_fragments(blocks: list[ProcessedBlock]) -> list[ProcessedBl
     gap_block = False  # 最后段落与当前块之间隔着图片/表格（Popo 式跨块配对）
     for block in blocks:
         if block.kind == "paragraph":
+            if block.source_parts and block.source_parts[0].get("role") == "figure_label":
+                result.append(block)
+                gap_block = True
+                continue
             if last_para_idx is not None:
                 prev = result[last_para_idx]
                 same_page = block.page_idx == prev.page_idx
@@ -2135,6 +2266,7 @@ def _merge_paragraph_fragments(blocks: list[ProcessedBlock]) -> list[ProcessedBl
                     label[2] != "." or re.match(r"\(?[a-zA-Z]\)\s", block.content[label.end():]))
                 if (
                     not is_caption
+                    and not (prev.source_parts and prev.source_parts[-1].get("no_join_after"))
                     and ((same_page and not need_signal) or (need_signal and _cross_page_ok(prev.content, block.content)))
                     and len(prev.content) < (4000 if need_signal else 200)
                     and not _ends_terminal(prev.content)
@@ -2144,7 +2276,11 @@ def _merge_paragraph_fragments(blocks: list[ProcessedBlock]) -> list[ProcessedBl
                     and not _is_byline(block.content)  # 也不把署名块并入上文
                 ):
                     # 合并：用空格连接
+                    if prev.source_parts and block.source_parts:
+                        block.source_parts = [dict(block.source_parts[0], joined=True,
+                                                   intervening_media=gap_block), *block.source_parts[1:]]
                     prev.content = prev.content.rstrip() + " " + block.content.lstrip()
+                    prev.source_parts = prev.source_parts + block.source_parts
                     gap_block = False
                     continue
             result.append(block)

@@ -19,6 +19,7 @@ from html import unescape
 from pathlib import Path
 
 from paper_output import HTML_IMAGE_RE
+from table_sources import check_table_math
 
 logger = logging.getLogger(__name__)
 
@@ -185,7 +186,8 @@ def _check_references_segmentation(body: str) -> list[str]:
 
 _MEDIA_RE = re.compile(r"!\[[^\]\n]*\]\((images/[^()\r\n]+)\)")
 _ANCHOR_RE = re.compile(r'<a id="([^"]+)"></a>')
-_TARGET_RE = re.compile(r"\]\(#((?:eq|ref|sec|fig|tab)-[^)\s]+)\)")
+_TARGET_RE = re.compile(r"\]\(#((?:eq|ref|bib|sec|fig|tab|fn)-[^)\s]+)\)")
+_HTML_TARGET_RE = re.compile(r"""<a\s+href=['"]#((?:table-)?(?:eq|ref|sec|fig|tab|fn)-[\w.-]+)['"]""", re.I)
 
 
 def _missing_images(body: str, paper_dir: Path) -> list[str]:
@@ -197,7 +199,7 @@ def _missing_images(body: str, paper_dir: Path) -> list[str]:
 
 def _link_issues(body: str) -> list[str]:
     anchors = _ANCHOR_RE.findall(body)
-    missing = set(_TARGET_RE.findall(body)) - set(anchors)
+    missing = (set(_TARGET_RE.findall(body)) | set(_HTML_TARGET_RE.findall(body))) - set(anchors)
     issues = [f"内部链接无目标: #{name}" for name in sorted(missing)]
     if len(set(anchors)) < len(anchors):
         issues.append("正文存在重复锚点")
@@ -230,6 +232,7 @@ def qc_paper_md(paper_md_path: Path) -> list[str]:
     warns += _missing_images(body, paper_md_path.parent)
     warns += _link_issues(body)
     warns += _detached_figures(body)
+    warns += check_table_math(body)
 
     for w in warns:
         logger.warning(f"  QC WARN: {w}")
